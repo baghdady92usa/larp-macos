@@ -58,6 +58,7 @@ mod after;
 pub mod callhook;
 mod relocate;
 mod replay;
+pub mod rosetta;
 pub mod resolve;
 mod stacks;
 mod threads;
