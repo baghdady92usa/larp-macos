@@ -11342,10 +11342,42 @@ impl Host {
     }
 
     /// Sends closed lists in execution scopes, without a signal between cuts.
+    ///
+    /// Each scope in one call where the host runs the lists of a call one
+    /// behind the other, as every Windows driver does. In a call each on
+    /// Apple's D3DMetal (a Mac): there a list reads a buffer before an earlier
+    /// list of the same call has copied into it, unless a barrier in the
+    /// reading list names the copy (measured, D3DMetal 4.0 beta 3 on Metal 4,
+    /// where passes run side by side unless a barrier orders them: with the
+    /// copy behind a dispatch of its own list, a dispatch and an indirect
+    /// dispatch of the next list read the bytes of the round before in 192
+    /// to 199 of 199 rounds, with no barrier, with the title's barrier from
+    /// compute to execute-indirect and with a UAV barrier alike; across two
+    /// calls never, whatever the lists held; docs/macos.md). Everything the
+    /// layer orders by the queue's order alone is ordered so between lists:
+    /// the uploads and fills ahead of a list, the copies behind it, a
+    /// record the CPU wrote and an indirect execution that runs by it.
+    /// `LARP_LISTS_TOGETHER=1` sends a scope in one call there too.
     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+        static APART: OnceLock<bool> = OnceLock::new();
+        let apart = *APART.get_or_init(|| {
+            let apart = larp_core::host::on_macos() && std::env::var("LARP_LISTS_TOGETHER").as_deref() != Ok("1");
+            if apart {
+                tracing::info!("host lists: each sent in a call of its own (D3DMetal orders lists only across calls)");
+            }
+            apart
+        });
         scopes.execute(lists, base, |call| {
             // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+            self.with_queue(queue, |q| unsafe {
+                if apart && call.len() > 1 {
+                    for list in call {
+                        q.ExecuteCommandLists(std::slice::from_ref(list));
+                    }
+                } else {
+                    q.ExecuteCommandLists(call);
+                }
+            });
         });
     }
 
