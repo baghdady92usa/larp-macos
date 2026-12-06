@@ -31,6 +31,7 @@ developer or publisher.
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[Frame Generation](docs/frame-generation.md)** | Which generator works on which card, and the OptiScaler + MFG Unlocker setup for RTX 20/30 (2x–6x; method by maraciuca and ProcyonVan) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **[macOS (Apple silicon) — experimental](docs/macos.md)** | Building on a Mac and running under CrossOver Wine + D3DMetal + Rosetta 2: what was measured, what changed for it, what is not checked yet |
 
 ---
 
