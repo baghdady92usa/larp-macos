@@ -19582,11 +19582,12 @@ impl Host {
     }
 
     /// Whether the host GPU adapter is an AMD GPU ([`desc_amd`]).
+    /// Not on a Mac: Apple's D3DMetal names its adapter "AMD Compatibility
+    /// Mode" with AMD's vendor id (`D3DM_VENDOR_ID` changes it), and what
+    /// this asks for is AMD's driver.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| desc_amd(&d))
+        !larp_core::host::on_macos()
+            && self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| desc_amd(&d))
     }
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
