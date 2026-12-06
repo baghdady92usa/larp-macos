@@ -5,8 +5,10 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`host`]: Windows, or Wine on Linux or macOS (Rosetta 2, D3DMetal).
 
 pub mod config;
+pub mod host;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
