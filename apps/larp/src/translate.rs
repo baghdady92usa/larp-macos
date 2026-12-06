@@ -187,6 +187,9 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    // On a Mac, as the layer translates there (mesh outputs in the order
+    // Metal counts smallest).
+    larp_shader::emit::set_host_counts_as_metal(larp_core::host::on_macos());
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

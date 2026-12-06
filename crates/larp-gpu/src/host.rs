@@ -3665,6 +3665,10 @@ fn create() -> windows::core::Result<Host> {
             );
             larp_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Apple's Metal (behind D3DMetal) counts a mesh shader's outputs
+        // by its own rule and refuses a pipeline over its limit: the
+        // translator orders such outputs for it (`larp_shader::emit`).
+        larp_shader::emit::set_host_counts_as_metal(larp_core::host::on_macos());
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
