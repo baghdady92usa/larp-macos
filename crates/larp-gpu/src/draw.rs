@@ -4462,6 +4462,9 @@ impl State {
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.ambient(list);
+        if crate::pipeline::is_ordered(self.pipeline as This) {
+            crate::barriers::after_dispatch(list);
+        }
     }
 
     /// After a dispatch: the stand-in for ray-traced indirect light
@@ -7270,6 +7273,9 @@ impl State {
             crate::dispatchstat::note(p, None);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             self.ambient(list);
+            if crate::pipeline::is_ordered(self.pipeline as This) {
+                crate::barriers::after_dispatch(list);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
