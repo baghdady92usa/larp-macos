@@ -995,10 +995,11 @@ mod gpu {
                     assert_eq!(label_b, label_f);
                     for (idx, (&[a, b, ..], (&g0, &g1))) in cases.iter().zip(b_res.iter().zip(f_res.iter())).enumerate() {
                         let both_zero = (a & 0x7FFF_FFFF) == 0 && (b & 0x7FFF_FFFF) == 0;
-                        if both_zero && *label_f == "warp" {
+                        if both_zero && (*label_f == "warp" || on_d3dmetal()) {
                             // DXIL FMax/FMin leaves +0 vs -0 sign unspecified when both inputs are zero;
-                            // verify both results are zero.
-                            assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp {name} case {idx} ({a:#010x}, {b:#010x}): got {g1:#010x}");
+                            // verify both results are zero. (Apple's GPUs behind D3DMetal take the
+                            // other zero there than the baseline does, as WARP may.)
+                            assert_eq!(g1 & 0x7FFF_FFFF, 0, "{label_f} {name} case {idx} ({a:#010x}, {b:#010x}): got {g1:#010x}");
                         } else {
                             assert!(
                                 bits_match_nan_aware(g1, g0),
@@ -1080,8 +1081,12 @@ mod gpu {
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
-                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
-                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                            if (lo_bits & 0x7FFF_FFFF) == 0
+                                && (c2 & 0x7FFF_FFFF) == 0
+                                && (*backend == "warp" || on_d3dmetal())
+                            {
+                                // (the sign of a zero from two zeros is the host's: WARP's, and D3DMetal's)
+                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
