@@ -2810,6 +2810,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 Ok(()) => {
                     note_native_16bit(&host.device);
                     crate::ambient::announce(&host);
+                    crate::pipeline::live_start();
                     Some(host)
                 }
                 Err(refusal) => {
