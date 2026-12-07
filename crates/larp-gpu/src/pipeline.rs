@@ -597,6 +597,7 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
+    live::bound(this as usize, &p.shaders, || make::ready(&p.host).is_some());
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -683,7 +684,13 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    !this.is_null() && (skipped_shader(&pipeline(this).shaders).is_some() || live::skipped(&pipeline(this).shaders))
+}
+
+/// Starts what lists and skips a running title's pipelines from a file
+/// (`LARP_PIPELINES_FILE`, [`live`]), once the host device is there.
+pub(crate) fn live_start() {
+    live::start();
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -989,6 +996,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
 mod known;
+mod live;
 mod make;
 mod manifest;
 mod mesh_prune;
