@@ -2358,7 +2358,8 @@ fn progress() {
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
+            let prune = larp_shader::emit::mesh_declared_prune_enabled();
+            if (commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused) || prune)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
@@ -2377,6 +2378,16 @@ fn progress() {
                     // worker pauses it with drawn-pipeline retention off.
                     if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
                         apply_drawn_commit_guard(&commit);
+                    }
+                    if prune && drawn_commit_headroom_low(commit.headroom()) {
+                        let freed = super::mesh_prune::clear_link_cache();
+                        if freed > 0 {
+                            tracing::warn!(
+                                freed_kib = freed >> 10,
+                                headroom_mib = commit.headroom() >> 20,
+                                "pipelines: Windows commit headroom fell below 4 GiB; emptied the mesh link cache"
+                            );
+                        }
                     }
                 }
             }
