@@ -2809,6 +2809,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             match verdict {
                 Ok(()) => {
                     note_native_16bit(&host.device);
+                    crate::ambient::announce(&host);
                     Some(host)
                 }
                 Err(refusal) => {
@@ -19094,6 +19095,10 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // The sky dome's mean, for the stand-in for ray-traced indirect
+            // light (nothing while that is off); what follows sets its own
+            // heaps, root signatures and pipelines.
+            crate::ambient::mean(self, copy);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
