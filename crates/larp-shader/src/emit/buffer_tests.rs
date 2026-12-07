@@ -1443,10 +1443,11 @@ pub(super) mod gpu {
                     assert_eq!(label_b, label_f);
                     for (idx, (&[a, b, ..], (&g0, &g1))) in cases.iter().zip(b_res.iter().zip(f_res.iter())).enumerate() {
                         let both_zero = (a & 0x7FFF_FFFF) == 0 && (b & 0x7FFF_FFFF) == 0;
-                        if both_zero && *label_f == "warp" {
+                        if both_zero && (*label_f == "warp" || on_d3dmetal()) {
                             // DXIL FMax/FMin leaves +0 vs -0 sign unspecified when both inputs are zero;
-                            // verify both results are zero.
-                            assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp {name} case {idx} ({a:#010x}, {b:#010x}): got {g1:#010x}");
+                            // verify both results are zero. (Apple's GPUs behind D3DMetal take the
+                            // other zero there than the baseline does, as WARP may.)
+                            assert_eq!(g1 & 0x7FFF_FFFF, 0, "{label_f} {name} case {idx} ({a:#010x}, {b:#010x}): got {g1:#010x}");
                         } else {
                             assert!(
                                 bits_match_nan_aware(g1, g0),
