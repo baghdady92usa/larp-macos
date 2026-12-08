@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,143 passed, 0 failed, 50 ignored (2026-12-08, on upstream 447b9cb1); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,150 passed, 0 failed, 52 ignored (2026-12-09, on upstream 4cca8375); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -565,6 +565,29 @@ ps -axo pid,stat,etime,comm | awk '$2 ~ /E/'        # a process that stays here 
 ioclasscount | tr ',' '\n' | grep -E 'AGXResource|IOGPUBufferMemoryDescriptor'   # hundreds of thousands with no game running
 top -l 1 -n 0 | grep PhysMem                         # tens of GB in the compressor that no process owns
 ```
+
+### 7.7 Dark squares on sunlit foliage
+
+In sunlight the plants by the house's deck, and the palms' trunks when the sun stands low, carry dark squares, other ones in every frame. Looked into on 2026-12-09 (upstream 447b9cb1, a sunlit morning on the deck, the start's own shot with nobody at the pad, pictures saved whole at 3840x2160 from a render of 1920x1088). Not solved. What is known:
+
+**Their shape.** Eight squares measured to the pixel in five pictures of three starts: 32 pixels wide (three of them 64), up to 63 high, at 0.37 to 0.65 of the brightness beside them, with sharp sides. Their left sides stand at 16 modulo 32 (14 to 21 as found) in every one: half a tile of 16 render pixels off a grid counted from the picture's left edge. Their upper sides lie within a few pixels of whole tiles of 16 render rows (33, 35 and 36 of them at 2160/1088 a row). The flag word the tiled cascade shadow programs mark is counted in tiles of 16 from the corner, so the squares are not simply those tiles; what works on a grid half a tile off has not been found.
+
+**How many** differs from start to start of one build as much as between the builds tried: four pictures of one start showed two to four squares each, the same build an hour later none to two. No count below says "fewer" for that reason, and a counter tried for it (pairs of upright steps of brightness) missed squares that touch each other or dark leaves.
+
+**They are of the sun's shadow.** With the eight `CS_ShadowRenderTiledCascades*` left out of a running title (`LARP_PIPELINES_FILE`, `skip`) the sun's light is gone from the scene and the squares with it. That says no more than that.
+
+**What did not take them away**, each in a running title or a start of its own:
+
+- Upstream's #432 (the six tiled shadow programs in their stripped form on 32-lane hosts; #2586 is in already). Four starts with it picked onto the branch: no error of the card's, 14.3 to 15.7 of the title's frames a second against 13.2 to 15.6 without, squares in the pictures of every start.
+- With #432 in: each family of shadow rays missing in turn (sun, screen, local lights, light cache, distant: 4.20); a wait behind every dispatch (4.18; `order all`, 10 frames a second while it stood); the four `...CascadesAlpha*` left out; the five density shadow programs left out; `CS_ShadowTileBalanceRTCost` left out. Not repeated without #432.
+- Upstream's #3121 (it carries #432, pairs the other ten tiled programs, reads the packed tile word through a view of unsigned integers in the replacement of `CS_ShadowRenderTiledCascades` and marks it with an atomic OR, and makes every translation return from one block under Wine). Merged onto the branch it names ten programs twice in `WHOLE`, since #2586 went into upstream after its base (`tables_name_each_program_once`; one copy taken out for the trial). One start: no error, 14.8 to 15.3 frames a second, squares in two of four pictures.
+- The loop limit of 4.15 put right: squares in the first start with it.
+
+Neither pull request is on the branch (`trial/pr432`, `trial/pr3121` locally). Testers on NVIDIA cards under Linux report on #3121 that their squares went with it; what is seen here may be another fault with the same look.
+
+**How the card makes waves** is as the layer's 32-lane forms take it (`tools/macos/probes/order`, `waves`): in thread groups of 64x1, 8x8 and 16x16 the waves are runs of 32 threads in the order of their index, a thread's lane is its index modulo 32, counts, prefix counts, ballots, least and greatest are the wave's threads', a branch half of the threads take keeps its takers, and a group barrier leaves the waves as they were.
+
+Not tried: whether a group's shared memory and an atomic OR on a typed view do under D3DMetal what #3121's replacement rests on; 64-bit atomics on typed views, which other Mac ports found to leave their texels at zero under Metal (section 9; `CS_ShadowRenderTiledCascades` as translated on 2026-12-06 used no atomics at all); the floating-point rules of the card (least and greatest of denormals, section 9); the programs that make the shadow masks, which work on tiles of 8 by 8 (`CS_GenerateShadowMasks_*`).
 
 ## 8. Not checked yet
 
