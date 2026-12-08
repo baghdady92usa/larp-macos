@@ -224,8 +224,19 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Under Wine on macOS it is the other way round, the new look unless the file asks for
+/// the classic panel: a Mac's own rows (`super::extra`, `mac_`) are in the new look alone.
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    classic_kept(value(s, "style").as_deref(), larp_core::host::on_macos())
+}
+
+/// [`classic`] for what the menu file keeps as its style, on a Mac or not.
+fn classic_kept(kept: Option<&str>, mac: bool) -> bool {
+    match kept {
+        Some("new") => false,
+        Some("classic") => true,
+        _ => !mac,
+    }
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -1479,6 +1490,25 @@ mod page_name_tests {
                 larp_core::i18n::lookup(key).is_some(),
                 "{key} is in no locale"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::classic_kept;
+
+    /// The style the file keeps is the one shown; with none kept, the classic
+    /// panel, but on a Mac the new look.
+    #[test]
+    fn the_new_look_is_a_macs_default_and_the_kept_style_goes_first() {
+        assert!(classic_kept(None, false));
+        assert!(!classic_kept(None, true));
+        assert!(classic_kept(Some("other"), false));
+        assert!(!classic_kept(Some("other"), true));
+        for mac in [false, true] {
+            assert!(classic_kept(Some("classic"), mac));
+            assert!(!classic_kept(Some("new"), mac));
         }
     }
 }
