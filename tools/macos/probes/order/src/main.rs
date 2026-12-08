@@ -19,6 +19,12 @@
 //!       what the host's NGX core says it has (on a Mac: Apple's, on MetalFX), and whether it
 //!       makes DLSS (1), frame generation (11) and ray reconstruction (13) on this device
 //!
+//!   wine .../order.exe waves
+//!       how the host makes waves of a thread group's threads, for groups of 64x1, 8x8 and
+//!       16x16: which threads share a wave, each one's lane, what a branch half of them take
+//!       and a group barrier leave of it (`waves.hlsl`, three times as DXIL in ORDERTEST_DXIL).
+//!       The layer's 32-lane forms of a console wave of 64 rest on it
+//!
 //!   wine .../order.exe bias
 //!       a sampler's level bias (MipLODBias), which a title sets below zero while an upscaler
 //!       renders small: is it applied to a draw's Sample, from a sampler heap and from a static
@@ -175,6 +181,119 @@ fn main() {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let mut gpu = Gpu { device: device.clone(), queue, fence, signalled: 0 };
+
+        // How the host makes waves. Every thread of four groups stores twelve words
+        // (`waves.hlsl`); the threads that read the same first lane are one wave.
+        if std::env::args().nth(1).as_deref() == Some("waves") {
+            const GROUPS: usize = 4;
+            const WORDS: usize = 12;
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of waves<X>x<Y>.dxil");
+            // Thread numbers as runs: 0-31, or 0,2,4-9.
+            let runs = |threads: &[u32]| -> String {
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < threads.len() {
+                    let mut j = i;
+                    while j + 1 < threads.len() && threads[j + 1] == threads[j] + 1 {
+                        j += 1;
+                    }
+                    out.push(if j == i { threads[i].to_string() } else { format!("{}-{}", threads[i], threads[j]) });
+                    i = j + 1;
+                }
+                out.join(",")
+            };
+            for (tx, ty) in [(64u32, 1u32), (8, 8), (16, 16)] {
+                let per_group = (tx * ty) as usize;
+                let code = std::fs::read(std::path::Path::new(&folder).join(format!("waves{tx}x{ty}.dxil"))).expect("the group size's DXIL");
+                let params = [D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }];
+                let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: params.as_ptr(), ..Default::default() };
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+                let blob = blob.unwrap();
+                let root: ID3D12RootSignature =
+                    device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                    .expect("the pipeline of a waves DXIL");
+                let bytes = (per_group * GROUPS * WORDS * 4) as u64;
+                let results = buffer(&device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let back = buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let (allocator, list) = gpu.list();
+                list.Reset(&allocator, None).unwrap();
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(0, results.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS as u32, 1, 1);
+                list.ResourceBarrier(&[transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(&back, &results);
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let words = std::slice::from_raw_parts(data.cast::<u32>(), per_group * GROUPS * WORDS).to_vec();
+                back.Unmap(0, None);
+                let word = |group: usize, thread: usize, w: usize| words[(group * per_group + thread) * WORDS + w];
+                let lanes: std::collections::BTreeSet<u32> = (0..per_group).map(|t| word(0, t, 1)).collect();
+                println!("a group of {tx}x{ty} threads: the lane count the threads read {lanes:?}");
+                let mut first_shape = None;
+                for group in 0..GROUPS {
+                    // The waves: threads by the first lane they read.
+                    let mut waves: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+                    for t in 0..per_group {
+                        waves.entry(word(group, t, 2)).or_default().push(t as u32);
+                    }
+                    let shape: Vec<String> = waves.values().map(|threads| runs(threads)).collect();
+                    // A thread's lane against its place among its wave's threads, and the counts.
+                    let mut lane_is_place = true;
+                    let mut lane_is_index = true;
+                    let mut counts_agree = true;
+                    let mut odd_agree = true;
+                    let mut barrier_keeps = true;
+                    for threads in waves.values() {
+                        let odd = threads.iter().filter(|t| *t % 2 == 1).count() as u32;
+                        for (place, &t) in threads.iter().enumerate() {
+                            let t = t as usize;
+                            lane_is_place &= word(group, t, 0) == place as u32;
+                            lane_is_index &= word(group, t, 0) == t as u32 % word(group, t, 1).max(1);
+                            counts_agree &= word(group, t, 4) == threads.len() as u32
+                                && word(group, t, 3) == place as u32
+                                && word(group, t, 6) == threads[0]
+                                && word(group, t, 7) == *threads.last().unwrap();
+                            if t % 2 == 1 {
+                                odd_agree &= word(group, t, 8) == odd;
+                            }
+                            barrier_keeps &= word(group, t, 10) == word(group, t, 2) && word(group, t, 11) == word(group, t, 4);
+                        }
+                    }
+                    let same = first_shape.get_or_insert_with(|| shape.clone()) == &shape;
+                    if group == 0 || !same {
+                        println!("  group {group}: {} waves: {}", shape.len(), shape.iter().map(|w| format!("[{w}]")).collect::<Vec<_>>().join(" "));
+                    }
+                    println!(
+                        "  group {group}: {}; a thread's lane is its place in its wave: {lane_is_place}, is its index modulo the lane count: {lane_is_index}; \
+                         counts, prefix, least and greatest as the wave's threads: {counts_agree}; in the odd threads' branch the wave's odd ones are active: {odd_agree}; \
+                         behind a group barrier the same wave: {barrier_keeps}",
+                        if same { "waves as in group 0" } else { "OTHER waves than group 0" }
+                    );
+                    if !(lane_is_place && counts_agree && odd_agree && barrier_keeps) && group == 0 {
+                        for t in 0..per_group.min(72) {
+                            let w: Vec<String> = (0..WORDS).map(|i| format!("{:x}", word(group, t, i))).collect();
+                            println!("    thread {t:3}: {}", w.join(" "));
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         // A sampler's level bias. A texture of 256x256 whose level n holds (n + 1) x 25 of 255
         // everywhere is drawn over a target of 64x64, four texels to a pixel: level 2 with no
