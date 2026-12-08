@@ -842,14 +842,19 @@ struct Span {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
-/// [`LOOP_LIMIT`] on a host that is Metal ([`super::host_counts_as_metal`]). Metal ends a draw
-/// whose every pixel runs longer than about 50 ms (`kIOGPUCommandBufferCallbackErrorHang`; the
-/// time is a pixel's, not the draw's), and after its second ended command buffer the queue
-/// ignores all work. VIctory-macOS measured both on an M5 Pro with D3DMetal 4.0 beta 3 and
-/// lowered its limit for it: "one lane's 2^20 passes took 60 to 195 ms on an Apple M5 GPU,
-/// where 2^14 take 1 to 3 ms" (its `victory-shader/src/emit/lower.rs`). A loop reaches the limit
-/// where its count comes from data the host has not mirrored yet: the world's first frames.
-pub(super) const LOOP_LIMIT_METAL: u32 = 1 << 14;
+/// The passes after which a loop of one stage is left, of [`super::loop_limit`]'s value. While
+/// that is [`LOOP_LIMIT`] each stage has its own, far below it (`count_iteration` says why);
+/// any other value is taken as it stands, for every stage. So a default of another value for
+/// some host is not a lower limit there but, for a pixel loop, one 128 times as high: on
+/// hosts that are Metal it was 2^14 for two days (docs/macos.md, 4.15).
+pub(super) fn stage_loop_limit(limit: u32, pixel: bool, per_vertex: bool) -> u32 {
+    match limit {
+        LOOP_LIMIT if pixel => 1 << 7,
+        LOOP_LIMIT if per_vertex => 1 << 8,
+        LOOP_LIMIT => 1 << 12,
+        named => named,
+    }
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -15146,12 +15151,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
+        let limit = stage_loop_limit(super::loop_limit(), self.s.pixel, self.s.mesh.is_some() || self.s.threads.is_none());
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
@@ -16715,5 +16715,29 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod loop_limit_tests {
+    use super::{LOOP_LIMIT, stage_loop_limit};
+
+    /// While no limit is named a loop is left after its stage's passes, on every host.
+    #[test]
+    fn a_stage_has_its_own_limit_while_none_is_named() {
+        assert_eq!(super::super::DEFAULT_LOOP_LIMIT, LOOP_LIMIT);
+        assert_eq!(stage_loop_limit(LOOP_LIMIT, true, false), 128);
+        assert_eq!(stage_loop_limit(LOOP_LIMIT, false, true), 256);
+        assert_eq!(stage_loop_limit(LOOP_LIMIT, false, false), 4096);
+    }
+
+    /// A named limit is every stage's. A host's default other than [`LOOP_LIMIT`] is therefore
+    /// no lower limit: 2^14 for Metal gave a pixel loop 128 times its passes.
+    #[test]
+    fn a_named_limit_is_every_stages() {
+        for (pixel, per_vertex) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(stage_loop_limit(1 << 14, pixel, per_vertex), 1 << 14);
+            assert!(stage_loop_limit(LOOP_LIMIT, pixel, per_vertex) < 1 << 14);
+        }
     }
 }
