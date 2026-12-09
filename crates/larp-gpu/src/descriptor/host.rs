@@ -5680,7 +5680,13 @@ mod tests {
             }
             .unwrap();
             let supports_buffer = support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0;
-            if format == DXGI_FORMAT_D32_FLOAT || !crate::host::on_wine() {
+            // Apple's D3DMetal (Wine on macOS) says a depth format has buffer
+            // support too (D3DMetal 4.0 beta 3 on an M4 Max: every format from
+            // 1 to 99 but 66, 68, 69 and 89; `order.exe formats`,
+            // docs/macos-commands.md). What the check makes of the host's
+            // answer is asserted below whatever the answer is.
+            let depth_too = larp_core::host::on_macos();
+            if (format == DXGI_FORMAT_D32_FLOAT && !depth_too) || !crate::host::on_wine() {
                 assert!(!supports_buffer, "format {} unexpectedly supports buffers", format.0);
             }
             assert_eq!(
