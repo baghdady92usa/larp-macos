@@ -155,7 +155,7 @@
         "look.start.invert_y.label": "反转鼠标 Y 轴",
         "look.start.mac_ambient.about": "游戏追踪间接光的替代：根据画面估算、一个恒定光，或者没有（室内会几乎全黑）。没有主机光线追踪时运行；有主机光线追踪时，只要光照探针的光线未命中也会运行。",
         "look.start.mac_ambient.label": "环境光",
-        "look.start.mac_metal.about": "Apple 的 D3DMetal 用两条路径中的哪一条驱动 GPU：Metal 4（macOS 27 及以后它自己的选择）或 Metal 3。在装有 D3DMetal 4.0 beta 3 的 M4 Max 上实测，开启主机光线追踪时，游戏在 Metal 3 下快约八分之一；关闭时两者相当。更改后的首次启动会重新编译着色器，约需三分钟。",
+        "look.start.mac_metal.about": "Apple 的 D3DMetal 用两条路径中的哪一条驱动 GPU：Metal 4（macOS 27 及以后它自己的选择）或 Metal 3。在装有 D3DMetal 4.0 beta 3 的 M4 Max 上实测，开启主机光线追踪时，游戏在 Metal 3 下快约八分之一；关闭时两者相当。使用 Metal 3 时，游戏也曾在进入世界七分钟后卡死一次。更改后的首次启动会重新编译着色器，约需三分钟。",
         "look.start.mac_metal.label": "Metal 版本",
         "look.start.mac_ray_tracing.about": "向 Apple 的 D3DMetal 请求光线追踪：游戏自身的光照、阴影和反射。尚不稳定：几分钟后 GPU 会出错，画面随之静止，直到重新启动。关闭时由环境光代替。",
         "look.start.mac_ray_tracing.label": "主机光线追踪",
