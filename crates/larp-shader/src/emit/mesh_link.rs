@@ -3,6 +3,10 @@
 //! the paired pixel shader's declared ISG1 inputs (opt-in via
 //! `LARP_MESH_DECLARED_PRUNE=1`). All `SV_*` system outputs and the pixel
 //! shader signature itself are preserved unchanged.
+//!
+//! A pair Metal counts over its limit of mesh outputs is linked further
+//! ([`link_mesh_read`]): by what the pixel program reads, and by which of the
+//! mesh program's clip distances can clip.
 use super::{
     HostShader,
     container::{self, SigElement},
@@ -245,7 +249,7 @@ fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader
 }
 
 pub(super) fn apply(shader: &mut Shader) -> Result<(), &'static str> {
-    if shader.pixel && UNREAD_OUT.get() {
+    if shader.pixel && UNREAD_OUT.with_borrow(Option::is_some) {
         return unread_inputs_out(shader);
     }
     INPUTS.with_borrow(|scope| match scope {
@@ -254,23 +258,154 @@ pub(super) fn apply(shader: &mut Shader) -> Result<(), &'static str> {
     })
 }
 
+/// DXIL's semantic kind of a clip distance.
+const CLIP_DISTANCE: u8 = 6;
+
+/// An arbitrary element and the columns of it a pixel program reads: a bit a column, from the
+/// element's first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Packed {
+    name: String,
+    index: u32,
+    mask: u8,
+}
+
+thread_local! {
+    /// While [`link_mesh_read`] translates the mesh program: the columns of its clip distances
+    /// that clip nothing may be left out ([`idle_clip`]), and the columns of its other outputs
+    /// that the pixel program does not read ([`unread_columns`]).
+    static IDLE_CLIP_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The outputs [`link_outputs`] packed to the columns read, for [`link_mesh_read`] to hand
+    /// to the pixel program's translation: both stages must declare such an element alike.
+    static PACKED: std::cell::RefCell<Vec<Packed>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The clip distance outputs of a mesh program that lose columns, each as its place among the
+/// vertex outputs and the columns it keeps (none: the element goes). Asked only for a pair
+/// linked by what its pixel program reads ([`link_mesh_read`]) on a host that counts as Metal
+/// ([`link_outputs`]), and it names none unless the outputs that program reads are still over
+/// Metal's limit in their smallest order: then the columns at a clip distance element's end
+/// that every store gives a constant of zero or more are left out
+/// (`Module::clip_columns_at_work`). Such a distance clips no triangle, so the picture is the
+/// same without it, and Metal counts 4 bytes a vertex for each, and 16 more for having any
+/// clip distance at all (`mesh_size`). An element the pixel program reads a column of stays
+/// whole. `inputs` are the pixel program's inputs as [`read_inputs`] gives them.
+///
+/// The title's lit-transform mesh programs declare four clip distances and write one plane's
+/// distance and three zeros: with textured deferred pixel programs that read every other
+/// output they take 264 bytes a vertex of the 256 that fit, and 252 with the one distance
+/// (`docs/macos.md`: the ground of some streets was not drawn).
+fn idle_clip(shader: &Shader, inputs: &[SigElement]) -> Result<Vec<(usize, u8)>, &'static str> {
+    let Some(mesh) = shader.mesh else {
+        return Ok(Vec::new());
+    };
+    let kept = |elements: &[SigElement]| -> Vec<SigElement> {
+        elements.iter().filter(|o| keep_declared(o, inputs)).cloned().collect()
+    };
+    let total = super::mesh_size::least_total(&kept(&shader.outputs), &kept(&shader.prims), mesh.max_vertices, mesh.max_primitives);
+    if total <= super::mesh_size::LIMIT {
+        return Ok(Vec::new());
+    }
+    let mut narrowed = Vec::new();
+    for (at, o) in shader.outputs.iter().enumerate() {
+        let read = |i: &SigElement| i.kind == CLIP_DISTANCE && i.index == o.index && i.usage != 0;
+        if o.kind != CLIP_DISTANCE || o.cols == 0 || inputs.iter().any(read) {
+            continue;
+        }
+        let cols = shader.m.clip_columns_at_work(at as u32)?.min(o.cols);
+        if cols < o.cols {
+            narrowed.push((at, cols));
+        }
+    }
+    Ok(narrowed)
+}
+
+/// The columns of arbitrary output `o` its pixel program reads, a bit a column from the
+/// output's first: those of the input of its name and index (`inputs` as [`read_inputs`] gives
+/// them). `None` where that input is not declared from the same register and column.
+fn read_of(o: &SigElement, inputs: &[SigElement]) -> Option<u8> {
+    let i = inputs.iter().find(|i| i.kind == 0 && i.index == o.index && i.name.eq_ignore_ascii_case(&o.name))?;
+    ((i.row, i.col) == (o.row, o.col)).then_some(i.usage & 0xf)
+}
+
+/// The arbitrary vertex outputs of a mesh program that lose the columns its pixel program does
+/// not read, each as its place among the vertex outputs and the columns it keeps (a bit a
+/// column, from the element's first). Asked as [`idle_clip`] is, with what that named
+/// (`narrowed`), and it names none unless the outputs are still over Metal's limit without
+/// the clip distances that clip nothing: then each output the pixel program reads some columns
+/// of and not all is packed to the columns read, in their order, from the element's first
+/// column on. An element of three columns takes 12 bytes a vertex where one of four takes 16.
+/// The pixel program must declare such an element the same way and read its columns where
+/// they are now ([`unread_inputs_out`]). A 16-bit output and one with no register stay whole.
+///
+/// The title's lit-transform programs with one texture coordinate more take 272 bytes a
+/// vertex, 260 with the one clip distance; their pixel program reads x, y and w of one output
+/// of four columns, and with that output as three they take the 256 that fit.
+fn unread_columns(shader: &Shader, inputs: &[SigElement], narrowed: &[(usize, u8)]) -> Vec<(usize, u8)> {
+    let Some(mesh) = shader.mesh else {
+        return Vec::new();
+    };
+    let vertex: Vec<SigElement> = shader
+        .outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| keep_declared(o, inputs))
+        .map(|(at, o)| SigElement { cols: narrowed.iter().find(|n| n.0 == at).map_or(o.cols, |n| n.1), ..o.clone() })
+        .filter(|o| o.cols != 0)
+        .collect();
+    let primitive: Vec<SigElement> = shader.prims.iter().filter(|o| keep_declared(o, inputs)).cloned().collect();
+    if super::mesh_size::least_total(&vertex, &primitive, mesh.max_vertices, mesh.max_primitives) <= super::mesh_size::LIMIT {
+        return Vec::new();
+    }
+    let unread = |(at, o): (usize, &SigElement)| {
+        if o.kind != 0 || o.half || o.row.is_none() || o.cols == 0 {
+            return None;
+        }
+        let whole = (1u8 << o.cols.min(4)) - 1;
+        let read = read_of(o, inputs)? & whole;
+        (read != 0 && read != whole).then_some((at, read))
+    };
+    shader.outputs.iter().enumerate().filter_map(unread).collect()
+}
+
 fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'static str> {
-    let prune = |outputs: &mut Vec<SigElement>| {
+    use super::bitcode::Kept;
+    // For a pair linked by what its pixel program reads on a host that counts as Metal: what
+    // else goes where leaving out the unread outputs is not enough.
+    let further = IDLE_CLIP_OUT.get() && super::host_counts_as_metal();
+    let narrowed = if further { idle_clip(shader, inputs)? } else { Vec::new() };
+    let packed = if further { unread_columns(shader, inputs, &narrowed) } else { Vec::new() };
+    if further {
+        let name = |&(at, mask): &(usize, u8)| Packed { name: shader.outputs[at].name.clone(), index: shader.outputs[at].index, mask };
+        PACKED.set(packed.iter().map(name).collect());
+    }
+    let prune = |outputs: &mut Vec<SigElement>, narrowed: &[(usize, u8)], packed: &[(usize, u8)]| {
         let mut map = Vec::with_capacity(outputs.len());
         let mut next = 0;
         outputs.retain_mut(|o| {
-            if !keep_declared(o, inputs) {
-                o.cols = 0;
+            let at = map.len();
+            let kept = if !keep_declared(o, inputs) {
+                Kept::first(next, 0)
+            } else if let Some(&(_, cols)) = narrowed.iter().find(|n| n.0 == at) {
+                Kept::first(next, cols)
+            } else if let Some(&(_, mask)) = packed.iter().find(|n| n.0 == at) {
+                Kept::of(next, mask)
+            } else {
+                Kept::first(next, o.cols)
+            };
+            if kept.width() != o.cols {
+                o.usage = kept.moved(o.usage);
+                o.cols = kept.width();
             }
             let keep = o.cols != 0;
-            map.push(keep.then_some((next, o.cols)));
+            map.push(keep.then_some(kept));
             next += u32::from(keep);
             keep
         });
         map
     };
-    let mut vertex = prune(&mut shader.outputs);
-    let mut primitive = prune(&mut shader.prims);
+    let mut vertex = prune(&mut shader.outputs, &narrowed, &packed);
+    let mut primitive = prune(&mut shader.prims, &[], &[]);
     // On a host that counts as Metal, what is left is put in the order in which it is smallest
     // again: the order chosen for all the outputs (`mesh_size::fit`, before the program was
     // lowered) need not be the smallest for those that stay.
@@ -279,11 +414,11 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'stat
     {
         let (was_vertex, was_primitive) = (shader.outputs.clone(), shader.prims.clone());
         if super::mesh_size::fit(&mut shader.outputs, &mut shader.prims, mesh.max_vertices, mesh.max_primitives).is_some() {
-            let moved = |map: &mut Vec<Option<(u32, u8)>>, was: &[SigElement], now: &[SigElement]| {
-                for (at, _) in map.iter_mut().flatten() {
-                    let element = was.get(*at as usize).ok_or("a mesh output outside its signature")?;
+            let moved = |map: &mut Vec<Option<Kept>>, was: &[SigElement], now: &[SigElement]| {
+                for kept in map.iter_mut().flatten() {
+                    let element = was.get(kept.id as usize).ok_or("a mesh output outside its signature")?;
                     let place = now.iter().position(|e| e == element).ok_or("a mesh output lost in its new order")?;
-                    *at = place as u32;
+                    kept.id = place as u32;
                 }
                 Ok::<(), &'static str>(())
             };
@@ -294,10 +429,20 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'stat
     shader.m.link_signature_ops(&vertex, &primitive)
 }
 
+/// What the mesh program of a pair came out as, for the translation of its pixel program
+/// ([`UNREAD_OUT`]): the clip distance elements it writes, and the outputs it packed to the
+/// columns read.
+#[derive(Debug, Clone, Default)]
+struct Linked {
+    clips: Vec<SigElement>,
+    packed: Vec<Packed>,
+}
+
 thread_local! {
     /// While [`link_mesh_read`] translates the pixel program: its arbitrary inputs with no
-    /// component read are left out of its signature ([`unread_inputs_out`]).
-    static UNREAD_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// component read are left out of its signature ([`unread_inputs_out`]), and it follows
+    /// what the mesh program, linked before it, came out as.
+    static UNREAD_OUT: std::cell::RefCell<Option<Linked>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether a pixel program keeps input `i`: a system value, or an arbitrary element it reads a
@@ -306,14 +451,49 @@ fn read(i: &SigElement) -> bool {
     i.kind != 0 || i.usage != 0
 }
 
+/// Whether one of `written`, the clip distance elements a mesh program writes, is all of the
+/// clip distance input `i`: the same distances in the same register.
+fn written_whole(i: &SigElement, written: &[SigElement]) -> bool {
+    written.iter().any(|o| o.index == i.index && (o.row, o.col) == (i.row, i.col) && o.cols >= i.cols)
+}
+
+/// The columns arbitrary input `i` keeps where the mesh program packed its output to the
+/// columns read ([`unread_columns`]): `None` for an input it wrote whole.
+fn packed_to(i: &SigElement, packed: &[Packed]) -> Option<u8> {
+    let p = packed.iter().find(|p| i.kind == 0 && p.index == i.index && p.name.eq_ignore_ascii_case(&i.name))?;
+    Some(p.mask & ((1u8 << i.cols.min(4)) - 1))
+}
+
 /// Leaves the arbitrary inputs a lowered pixel program reads no component of out of its
-/// signature, and renumbers its reads of the others.
+/// signature, and renumbers its reads of the others. A clip distance input the mesh program no
+/// longer writes whole ([`idle_clip`]) is left out too, and an input the mesh program packed
+/// to the columns read ([`unread_columns`]) is declared with those columns and read where they
+/// are now. The program reading a clip distance or a column that was left out is an error.
 fn unread_inputs_out(shader: &mut Shader) -> Result<(), &'static str> {
+    use super::bitcode::Kept;
+    let linked = UNREAD_OUT.with_borrow(|linked| linked.clone()).unwrap_or_default();
+    let left_out = |i: &SigElement| i.kind == CLIP_DISTANCE && !written_whole(i, &linked.clips);
+    if shader.inputs.iter().any(|i| left_out(i) && i.usage != 0) {
+        return Err("a read of a clip distance the mesh program leaves out");
+    }
+    if shader.inputs.iter().any(|i| packed_to(i, &linked.packed).is_some_and(|mask| i.usage & !mask != 0)) {
+        return Err("a read of an input column the mesh program leaves out");
+    }
     let mut map = Vec::with_capacity(shader.inputs.len());
     let mut next = 0;
-    shader.inputs.retain(|i| {
-        let keep = read(i);
-        map.push(keep.then_some(next));
+    shader.inputs.retain_mut(|i| {
+        let keep = read(i) && !left_out(i);
+        // An input that stays as it is keeps every column where it is, whatever it declares.
+        let kept = match packed_to(i, &linked.packed) {
+            Some(mask) if keep => {
+                let kept = Kept::of(next, mask);
+                i.usage = kept.moved(i.usage);
+                i.cols = kept.width();
+                kept
+            }
+            _ => Kept::first(next, 4),
+        };
+        map.push(keep.then_some(kept));
         next += u32::from(keep);
         keep
     });
@@ -346,9 +526,13 @@ fn read_inputs(pixel: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
 /// (what it reads is taken from it), `quad` whether that is its quad mask variant.
 ///
 /// For a pair Metal counts over its limit of mesh outputs whose pixel stage declares every
-/// output ([`link_mesh_declared`] then leaves all of them in). An error where the two do not
-/// come out matching: an input the pixel program still declares that the mesh program does
-/// not write to the same register.
+/// output ([`link_mesh_declared`] then leaves all of them in). Where that is not enough, the
+/// columns of the mesh program's clip distances that clip nothing go too ([`idle_clip`]), and
+/// with them the pixel program's input of those distances; and where that is not enough
+/// either, each output is packed to the columns the pixel program reads of it, in both
+/// ([`unread_columns`]). An error where the two do not come out matching: an arbitrary or clip
+/// distance input the pixel program still declares that the mesh program does not write to
+/// the same register.
 pub fn link_mesh_read(
     mesh: &[u8],
     pixel: &[u8],
@@ -357,24 +541,40 @@ pub fn link_mesh_read(
 ) -> Result<(HostShader, HostShader), ShaderError> {
     const MISMATCH: ShaderError =
         ShaderError::Unsupported { offset: 0, what: "a linked mesh and pixel pair whose signatures do not match" };
-    let linked_mesh = scoped_translate(mesh, read_inputs(translated)?)?;
+    let (linked_mesh, packed) = {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IDLE_CLIP_OUT.set(false);
+                PACKED.set(Vec::new());
+            }
+        }
+        IDLE_CLIP_OUT.set(true);
+        PACKED.set(Vec::new());
+        let _restore = Restore;
+        let linked = scoped_translate(mesh, read_inputs(translated)?)?;
+        (linked, PACKED.take())
+    };
+    let written = {
+        let m = Container::parse(&linked_mesh.dxil)?;
+        [outputs(&m, FourCC::OSG1)?, outputs(&m, FourCC::PSG1)?].concat()
+    };
     let linked_pixel = {
         struct Restore;
         impl Drop for Restore {
             fn drop(&mut self) {
-                UNREAD_OUT.set(false);
+                UNREAD_OUT.set(None);
             }
         }
-        UNREAD_OUT.set(true);
+        let clips = written.iter().filter(|o| o.kind == CLIP_DISTANCE).cloned().collect();
+        UNREAD_OUT.set(Some(Linked { clips, packed }));
         let _restore = Restore;
         if quad { super::translate_quad_masked(pixel) } else { super::translate(pixel) }?
     };
-    let m = Container::parse(&linked_mesh.dxil)?;
-    let written = [outputs(&m, FourCC::OSG1)?, outputs(&m, FourCC::PSG1)?].concat();
     let p = Container::parse(&linked_pixel.dxil)?;
-    for input in outputs(&p, FourCC::ISG1)?.iter().filter(|i| i.kind == 0) {
+    for input in outputs(&p, FourCC::ISG1)?.iter().filter(|i| matches!(i.kind, 0 | CLIP_DISTANCE)) {
         let matched = written.iter().any(|o| {
-            o.kind == 0
+            o.kind == input.kind
                 && o.index == input.index
                 && o.name.eq_ignore_ascii_case(&input.name)
                 && (o.row, o.col) == (input.row, input.col)
@@ -477,6 +677,178 @@ mod tests {
         let kept = read_inputs(&pixel).unwrap();
         assert!(keep_declared(&sig("TEXCOORD", 9, 0), &kept) && keep_declared(&sig("SV_ClipDistance", 0, 6), &kept));
         assert!(!keep_declared(&sig("COLOR", 0, 0), &kept) && !keep_declared(&sig("TEXCOORD", 4, 0), &kept));
+    }
+
+    /// The outputs of the title's lit-transform mesh programs by width: a position, four
+    /// clip distances in register 1, and 54 components more in five float4, nine float3, two
+    /// float2 and three floats. 264 bytes a vertex as Metal counts them, 128 vertices.
+    fn lit_transform() -> Vec<SigElement> {
+        let el = |name: &str, index: u32, kind: u8, row: u32, cols: u8| SigElement {
+            row: Some(row),
+            cols,
+            usage: (1 << cols) - 1,
+            ..sig(name, index, kind)
+        };
+        let mut outputs = vec![el("SV_Position", 0, 3, 0, 4), el("SV_ClipDistance", 0, CLIP_DISTANCE, 1, 4)];
+        let widths = [4u8, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 1, 1, 1];
+        outputs.extend(widths.iter().enumerate().map(|(n, &cols)| el("TEXCOORD", n as u32, 0, 2 + n as u32, cols)));
+        outputs
+    }
+
+    /// A mesh program of `outputs` for 128 vertices that stores `clip` to the columns of
+    /// output 1, twice over as the title's programs do: `None` a value it computes on one of
+    /// its two paths, `Some` a constant. The stores are as a linked program has them: a
+    /// constant the console program writes on both paths is the join of the two, and its bits
+    /// are cast to a float. The second time round the constants are stored as they are.
+    fn mesh_storing(outputs: &[SigElement], clip: [Option<f32>; 4]) -> Shader {
+        use super::super::bitcode::Cast;
+        let mut shader = Shader::new(false);
+        shader.mesh = Some(super::super::shader::Mesh { max_vertices: 128, max_primitives: 128, topology: 2 });
+        shader.outputs = outputs.to_vec();
+        let m = &mut shader.m;
+        let (void, f32t, i32t, i8t) = (m.void(), m.float(), m.int(32), m.int(8));
+        let store = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let store = m.function("dx.op.storeVertexOutput.f32", store, None, false);
+        let (plain, clipped, block) = (m.new_block(), m.new_block(), m.new_block());
+        let distance = {
+            let (a, b) = (m.i32(7), m.i32(9));
+            m.bin(clipped, super::super::bitcode::Bin::Mul, a, b)
+        };
+        for joined in [true, false] {
+            for (column, value) in clip.iter().enumerate() {
+                let value = match *value {
+                    Some(k) if !joined => m.f32(k.to_bits()),
+                    value => {
+                        let bits = m.phi(block, i32t);
+                        let on_plain = m.i32(value.unwrap_or(0.0).to_bits());
+                        let on_clipped = value.map_or(distance, |k| m.i32(k.to_bits()));
+                        m.set_phi(bits, vec![(on_plain, plain), (on_clipped, clipped)]);
+                        m.cast(block, Cast::Bitcast, bits, f32t)
+                    }
+                };
+                let args = vec![m.i32(171), m.i32(1), m.i32(0), m.i8(column as u8), value, m.i32(0)];
+                m.call(block, store, args);
+            }
+        }
+        shader
+    }
+
+    /// A pixel program's inputs as [`read_inputs`] gives them for a mesh program's `outputs`:
+    /// every arbitrary one read whole, the clip distances declared and `clip_read` of them read.
+    fn reading(outputs: &[SigElement], clip_read: u8) -> Vec<SigElement> {
+        let mut inputs = outputs.to_vec();
+        for i in inputs.iter_mut().filter(|i| i.kind == CLIP_DISTANCE) {
+            i.usage = clip_read;
+        }
+        inputs
+    }
+
+    /// The street's ground (`docs/macos.md`): the title's lit-transform mesh programs write one
+    /// plane's distance and three zeros to four clip distances, and with a pixel program that
+    /// reads every other output they are 8 bytes a vertex over Metal's limit in any order.
+    /// The three zeros clip nothing: without them the pair fits. A distance the program
+    /// computes stays, and so does a constant under zero, which clips everything.
+    #[test]
+    fn clip_distances_that_clip_nothing_go_from_a_pair_still_over_metals_limit() {
+        use super::super::mesh_size::{LIMIT, least_total};
+        let outputs = lit_transform();
+        let inputs = reading(&outputs, 0);
+        assert_eq!(least_total(&outputs, &[], 128, 128), 264 * 128);
+        let narrowed = |clip: [Option<f32>; 4], inputs: &[SigElement]| idle_clip(&mesh_storing(&outputs, clip), inputs).unwrap();
+        assert_eq!(narrowed([None, Some(0.0), Some(0.0), Some(0.0)], &inputs), [(1, 1)]);
+        let mut fitted = outputs.clone();
+        fitted[1].cols = 1;
+        assert_eq!(least_total(&fitted, &[], 128, 128), 252 * 128);
+        assert!(least_total(&fitted, &[], 128, 128) <= LIMIT);
+        // Every distance a constant that clips nothing: the element goes, and Metal's 16 bytes
+        // for having a clip distance with it.
+        assert_eq!(narrowed([Some(0.0), Some(1.0), Some(0.0), Some(f32::INFINITY)], &inputs), [(1, 0)]);
+        fitted.remove(1);
+        assert_eq!(least_total(&fitted, &[], 128, 128), 232 * 128);
+        // What can clip stays, with every column before it.
+        assert_eq!(narrowed([Some(0.0), None, Some(0.0), Some(0.0)], &inputs), [(1, 2)]);
+        assert_eq!(narrowed([None, Some(0.0), Some(-1.0), Some(0.0)], &inputs), [(1, 3)]);
+        assert_eq!(narrowed([None, Some(0.0), Some(0.0), Some(f32::NAN)], &inputs), []);
+        assert_eq!(narrowed([None, None, None, None], &inputs), []);
+        // A pixel program that reads a clip distance keeps them all.
+        assert_eq!(narrowed([None, Some(0.0), Some(0.0), Some(0.0)], &reading(&outputs, 0b0100)), []);
+    }
+
+    /// A pair that fits by what its pixel program reads keeps its clip distances as they are:
+    /// here the pixel program does not read the last float4, 248 bytes a vertex.
+    #[test]
+    fn clip_distances_stay_where_a_pair_fits_without_them() {
+        let outputs = lit_transform();
+        let mut inputs = reading(&outputs, 0);
+        inputs.retain(|i| !(i.name == "TEXCOORD" && i.index == 4));
+        let shader = mesh_storing(&outputs, [None, Some(0.0), Some(0.0), Some(0.0)]);
+        assert_eq!(idle_clip(&shader, &inputs).unwrap(), []);
+        // And a program that is no mesh program has none to lose.
+        let mut plain = mesh_storing(&outputs, [None, Some(0.0), Some(0.0), Some(0.0)]);
+        plain.mesh = None;
+        assert_eq!(idle_clip(&plain, &reading(&outputs, 0)).unwrap(), []);
+    }
+
+    /// The lit-transform programs with one texture coordinate more (`docs/macos.md`): 272 bytes
+    /// a vertex, 260 once three of the four clip distances are gone, and the 256 that fit with
+    /// the one output their pixel program reads x, y and w of packed to those three columns.
+    /// A pair the clip distances are enough for keeps every other output whole.
+    #[test]
+    fn outputs_are_packed_to_the_columns_read_where_clip_distances_are_not_enough() {
+        use super::super::mesh_size::{LIMIT, least_total};
+        let mut outputs = lit_transform();
+        let more = SigElement { name: "TEXCOORD".into(), index: 40, row: Some(30), cols: 2, usage: 0b11, ..outputs[2].clone() };
+        outputs.push(more);
+        assert_eq!(least_total(&outputs, &[], 128, 128), 272 * 128);
+        // The pixel program: x, y and w of the first float4, everything else whole.
+        let mut inputs = reading(&outputs, 0);
+        inputs[2].usage = 0b1011;
+        let shader = mesh_storing(&outputs, [None, Some(0.0), Some(0.0), Some(0.0)]);
+        let narrowed = idle_clip(&shader, &inputs).unwrap();
+        assert_eq!(narrowed, [(1, 1)]);
+        assert_eq!(unread_columns(&shader, &inputs, &narrowed), [(2, 0b1011)]);
+        let mut fitted = outputs.clone();
+        (fitted[1].cols, fitted[2].cols) = (1, 3);
+        assert_eq!(least_total(&fitted, &[], 128, 128), 256 * 128);
+        assert!(least_total(&fitted, &[], 128, 128) <= LIMIT);
+        // Enough without it: nothing is packed.
+        let plain = lit_transform();
+        let mut reads = reading(&plain, 0);
+        reads[2].usage = 0b1011;
+        let shader = mesh_storing(&plain, [None, Some(0.0), Some(0.0), Some(0.0)]);
+        let narrowed = idle_clip(&shader, &reads).unwrap();
+        assert_eq!(unread_columns(&shader, &reads, &narrowed), []);
+        // Not an output the pixel program declares from another column, and not a 16-bit one.
+        let mut shifted = inputs.clone();
+        shifted[2].col = 1;
+        assert_eq!(read_of(&outputs[2], &shifted), None);
+        let mut halves = mesh_storing(&outputs, [None, Some(0.0), Some(0.0), Some(0.0)]);
+        halves.outputs[2].half = true;
+        assert_eq!(unread_columns(&halves, &inputs, &[(1, 1)]), []);
+    }
+
+    /// The pixel program follows what the mesh program packed: the columns kept of an input
+    /// are the mesh program's, within the columns the input declares.
+    #[test]
+    fn a_packed_input_keeps_the_columns_the_mesh_program_kept() {
+        let packed = [Packed { name: "TEXCOORD".into(), index: 14, mask: 0b1011 }];
+        let input = |name: &str, index: u32, kind: u8, cols: u8| SigElement { cols, ..sig(name, index, kind) };
+        assert_eq!(packed_to(&input("texcoord", 14, 0, 4), &packed), Some(0b1011));
+        assert_eq!(packed_to(&input("TEXCOORD", 14, 0, 2), &packed), Some(0b0011));
+        assert_eq!(packed_to(&input("TEXCOORD", 15, 0, 4), &packed), None);
+        assert_eq!(packed_to(&input("TEXCOORD", 14, CLIP_DISTANCE, 4), &packed), None);
+    }
+
+    /// The pixel program of a pair whose mesh program lost clip distances declares them no
+    /// more: an input is written whole only by the same distances in the same register.
+    #[test]
+    fn a_clip_distance_input_is_written_whole_by_the_same_columns_in_its_register() {
+        let clip = |row: u32, cols: u8| SigElement { row: Some(row), cols, ..sig("SV_ClipDistance", 0, CLIP_DISTANCE) };
+        assert!(written_whole(&clip(1, 4), &[clip(1, 4)]));
+        assert!(!written_whole(&clip(1, 4), &[clip(1, 1)]));
+        assert!(!written_whole(&clip(1, 4), &[]));
+        assert!(!written_whole(&clip(1, 4), &[clip(2, 4)]));
+        assert!(written_whole(&clip(1, 1), &[clip(1, 4)]));
     }
 
     #[test]
