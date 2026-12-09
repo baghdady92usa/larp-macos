@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,150 passed, 0 failed, 52 ignored (2026-12-09, on upstream 4cca8375); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,201 passed, 0 failed, 52 ignored (2026-12-09, on upstream 9135afc8); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -50,7 +50,7 @@ The adapter calls itself "AMD Compatibility Mode" with AMD's vendor id. The laye
 
 D3DMetal's own switches, for experiments: `D3DM_SUPPORT_DXR=0` (no ray tracing: the title's picture is then nearly black, its lighting comes from it, which is what the ambient light of 4.17 stands in for), `D3DM_BOUNDS_CHECK`, `D3DM_VENDOR_ID`, `D3DM_ENABLE_METALFX`, `D3DM_MTL4` (`0`: Metal 3 in place of Metal 4; the one title run with it stood still in the world), `D3DM_MAX_FPS`, and `MTL_HUD_ENABLED=1` for Metal's frame-time overlay.
 
-A pipeline's cached blob has no bytes here (`GetCachedBlob` succeeds with a null pointer and a size of 0), so the layer keeps no pipeline blobs on a Mac and its warm manifest passes nothing over; what makes a second start fast is Metal's own cache. The GPU takes the other zero than the layer's baseline translation for `max` and `min` of +0 and -0, as WARP may: two hardware tests of upstream's `LARP_HOST_FLOAT` forms failed on it. Upstream took those forms out again for v1.2.5 (they are to return in v1.3.0), and the commit that let the two tests pass here went with them; it is kept on the branch `backup/macos-before-355755b` (d075ff2) for then.
+A pipeline's cached blob has no bytes here (`GetCachedBlob` succeeds with a null pointer and a size of 0), so the layer keeps no pipeline blobs on a Mac and its warm manifest passes nothing over; what makes a second start fast is Metal's own cache. The GPU takes the other zero than the layer's baseline translation for `max` and `min` of +0 and -0, as WARP may: two hardware tests of upstream's `LARP_HOST_FLOAT` forms failed on it. Upstream took those forms out for v1.2.5 and brought them back in its v1.3.0 batch (in the base since 9135afc8, 2026-12-09); the commit that lets the two tests pass here, which had gone with them, is on the branch again. The forms stay off unless `LARP_HOST_FLOAT` asks for them, and no run here has asked.
 
 D3DMetal 4 drives the GPU through Metal 4 (`MTL4CommandQueue`). It answers D3D12 timestamp queries with zeros, so the layer's own sums of the card's time (`LARP_CARD_TIMES`) say nothing here; section 6.3 has what does.
 
@@ -578,12 +578,12 @@ In sunlight the plants by the house's deck, and the palms' trunks when the sun s
 
 **What did not take them away**, each in a running title or a start of its own:
 
-- Upstream's #432 (the six tiled shadow programs in their stripped form on 32-lane hosts; #2586 is in already). Four starts with it picked onto the branch: no error of the card's, 14.3 to 15.7 of the title's frames a second against 13.2 to 15.6 without, squares in the pictures of every start.
+- Upstream's #432 (the six tiled shadow programs in their stripped form on 32-lane hosts; #2586 is in already). Four starts with it picked onto the branch: no error of the card's, 14.3 to 15.7 of the title's frames a second against 13.2 to 15.6 without, squares in the pictures of every start. Upstream merged it on 2026-12-09 (2fb7dd36; ffc5094a keeps its lane-pair webs to hosts of 32 lanes, which this one is), and it is in the base since 9135afc8: the first start on that base (2026-12-09, 14.2 to 15.0 frames a second, no error) has steps of brightness with upright and level sides in the fan palm's leaves in all four of its pictures of the plants, fainter in these four than in the pictures before, which with the spread between starts says nothing.
 - With #432 in: each family of shadow rays missing in turn (sun, screen, local lights, light cache, distant: 4.20); a wait behind every dispatch (4.18; `order all`, 10 frames a second while it stood); the four `...CascadesAlpha*` left out; the five density shadow programs left out; `CS_ShadowTileBalanceRTCost` left out. Not repeated without #432.
 - Upstream's #3121 (it carries #432, pairs the other ten tiled programs, reads the packed tile word through a view of unsigned integers in the replacement of `CS_ShadowRenderTiledCascades` and marks it with an atomic OR, and makes every translation return from one block under Wine). Merged onto the branch it names ten programs twice in `WHOLE`, since #2586 went into upstream after its base (`tables_name_each_program_once`; one copy taken out for the trial). One start: no error, 14.8 to 15.3 frames a second, squares in two of four pictures.
 - The loop limit of 4.15 put right: squares in the first start with it.
 
-Neither pull request is on the branch (`trial/pr432`, `trial/pr3121` locally). Testers on NVIDIA cards under Linux report on #3121 that their squares went with it; what is seen here may be another fault with the same look.
+#432 is on the branch as part of upstream; #3121 is not (`trial/pr3121` locally, on the base of 2026-12-08, as is `trial/pr432`, which nothing needs any more). Testers on NVIDIA cards under Linux report on #3121 that their squares went with it; what is seen here may be another fault with the same look.
 
 **How the card makes waves** is as the layer's 32-lane forms take it (`tools/macos/probes/order`, `waves`): in thread groups of 64x1, 8x8 and 16x16 the waves are runs of 32 threads in the order of their index, a thread's lane is its index modulo 32, counts, prefix counts, ballots, least and greatest are the wave's threads', a branch half of the threads take keeps its takers, and a group barrier leaves the waves as they were.
 
