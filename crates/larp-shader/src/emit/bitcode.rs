@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod link;
+pub(crate) use link::Kept;
 pub mod opt;
 mod pairs;
 
