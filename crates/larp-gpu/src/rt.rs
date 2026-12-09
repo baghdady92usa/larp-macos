@@ -1687,9 +1687,24 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
     Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
 }
 
+/// Whether a build or copy whose host structure takes `need` bytes is made for a range of
+/// `range` bytes the title gave it: when it fits; and, larger, where every structure has a
+/// buffer of its own (`own`, [`own_buffers`]), since nothing lies behind it there that it could
+/// lie over: the title's address only names it. Never for an address the title handed out no
+/// range at (0).
+///
+/// The second case is met on Apple's D3DMetal with its Metal 3 path (`D3DM_MTL4=0`): an update
+/// leaves another compacted size there than the full build the title sized its range by
+/// (84,224 bytes asked, 100,608 after an update, D3DMetal 4.0 beta 3), so the compaction copy
+/// of every structure updated before it was refused, and each later update of it too, as a
+/// full build with no structure to update.
+fn fits(need: u64, range: u64, own: bool) -> bool {
+    range != 0 && (need <= range || own)
+}
+
 /// Where a build or copy of the title's at `dest` goes: its block's buffer, when the host's
-/// size `need` fits the range the title gave it ([`range_at`]), with the span of its `need`
-/// bytes in a reserved block: taken here, so that they are mapped before the list that writes
+/// size `need` fits the range the title gave it ([`range_at`], [`fits`]), with the span of its
+/// `need` bytes in a reserved block: taken here, so that they are mapped before the list that writes
 /// them runs (a chunk is mapped before the first build into it: mapping a tile into an
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
@@ -1704,7 +1719,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
     };
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
-        Some((_, range, _)) if need > range => {
+        Some((_, range, _)) if !fits(need, range, own_buffers()) => {
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(
@@ -1718,11 +1733,30 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
-            None => refuse(None),
-        },
+        Some((block, range, sparse)) => {
+            if need > range {
+                // (in a buffer of its own: [`fits`])
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        at = format_args!("{dest:#x}"),
+                        host = need,
+                        range,
+                        what,
+                        "host ray tracing: a structure's host size is larger than the range the title gave it; it has \
+                         a buffer of its own and is made (said once)"
+                    );
+                }
+            }
+            match sparse {
+                None => Some((block, None)),
+                // (of the title's block no more than its range is mapped)
+                Some((sparse, at)) => match sparse.span(at, need.min(range)) {
+                    Some(span) => Some((block, Some(Arc::new(span)))),
+                    None => refuse(None),
+                },
+            }
+        }
     }
 }
 
@@ -5753,6 +5787,23 @@ mod meshlet_bounds_tests {
             ));
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod placed_tests {
+    #[test]
+    fn a_structure_larger_than_its_range_is_made_only_in_a_buffer_of_its_own() {
+        // In a block several structures share it would lie over the next one.
+        assert!(super::fits(84_224, 84_224, false));
+        assert!(super::fits(256, 84_224, false));
+        assert!(!super::fits(100_608, 84_224, false));
+        // In a buffer of its own nothing lies behind it (D3DMetal's Metal 3 path, after an update).
+        assert!(super::fits(100_608, 84_224, true));
+        assert!(super::fits(162_304, 84_224, true));
+        // An address the title handed out no range at takes no structure either way.
+        assert!(!super::fits(256, 0, false));
+        assert!(!super::fits(256, 0, true));
     }
 }
 
