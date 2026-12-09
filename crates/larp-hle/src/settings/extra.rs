@@ -42,13 +42,6 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 /// as `LARP_RT_MISS` has it, traced, or every ray a miss.
 const RAYS: &[(&str, &str)] = &[("auto", "menu.choice.auto"), ("traced", "look.mac.rays.traced"), ("miss", "look.mac.rays.miss")];
 
-/// The two paths of Apple's D3DMetal to the card, as its switch `D3DM_MTL4` has them (1 and 0):
-/// Metal 4, which is its own choice and so the default, and Metal 3. (D3DMetal 4.0 beta 3,
-/// `D3DMDevice::MTL4OptionEnabled`: Metal 4 from macOS 27 on, unless the user's global default
-/// `D3DM_MTL4` says no or, going before that, the variable does, read with `atoi`; on an
-/// older macOS its Metal 3 path is the only one and the row changes nothing.)
-const METALS: &[(&str, &str)] = &[("4", "Metal 4"), ("3", "Metal 3")];
-
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -211,9 +204,6 @@ pub(super) const STARTS: &[Start] = &[
     // Host ray tracing is D3DMetal's to give, when the process starts: `tools/macos/larp.sh`
     // reads the row from the menu's file before it starts Wine.
     Start { key: "mac_ray_tracing", store: Store::Menu, values: OFF_ON, first: Some("D3DM_SUPPORT_DXR") },
-    // So is the path D3DMetal drives the card by, Metal 4 or Metal 3: `larp.sh` reads this row
-    // too and gives D3DMetal its `D3DM_MTL4` (docs/macos.md, 4.24).
-    Start { key: "mac_metal", store: Store::Menu, values: METALS, first: Some("D3DM_MTL4") },
     Start {
         key: "mac_ambient",
         store: Store::Menu,
@@ -276,14 +266,18 @@ fn atoi(text: &str) -> i64 {
     if negative { -n } else { n }
 }
 
-/// The path of D3DMetal's that `D3DM_MTL4` with the value `asked` names, as the row `mac_metal`
-/// calls it: Metal 3 for anything `atoi` makes 0 of, else Metal 4. `None` where the variable
-/// is not set: D3DMetal then chooses by itself (Metal 4 where the Mac has it).
+/// The path of Apple's D3DMetal to the card that its switch `D3DM_MTL4` with the value `asked`
+/// names: Metal 3 for anything `atoi` makes 0 of, else Metal 4. `None` where the variable is
+/// not set: D3DMetal then chooses by itself (4.0 beta 3, `D3DMDevice::MTL4OptionEnabled`:
+/// Metal 4 from macOS 27 on, unless the user's global default `D3DM_MTL4` says no; on an older
+/// macOS its Metal 3 path is the only one). The menu has no row for it: on its Metal 3 path
+/// the title stood still after minutes in the world (docs/macos.md, 4.24), and the variable
+/// is there for whoever tries it again.
 fn metal_asked(asked: Option<&str>) -> Option<&'static str> {
     asked.map(|v| if atoi(v) == 0 { "Metal 3" } else { "Metal 4" })
 }
 
-/// The path this run asked D3DMetal for ([`metal_asked`]), if it asked.
+/// The path this run asked D3DMetal for ([`metal_asked`]), if it asked: for the log.
 pub fn metal_now() -> Option<&'static str> {
     metal_asked(std::env::var("D3DM_MTL4").ok().as_deref())
 }
@@ -680,16 +674,14 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 /// the names the launcher's own list (`LARP_SET_BY_LAUNCHER`) then holds.
 ///
 /// The new run cannot read these from the menu's file by itself as it reads the layer's own
-/// start options: D3DMetal takes `D3DM_SUPPORT_DXR` and `D3DM_MTL4` when its process starts,
-/// before any code of the layer's runs, and the launcher is not run again by a restart from
-/// the menu. So the restart decides them as the launcher would, from the rows as they are kept
-/// now (`ray_tracing`: the row `mac_ray_tracing` is on; `metal_3`: the row `mac_metal` asks for
-/// Metal 3), and only those the launcher set of its own accord (`named`): one the user fixed in
-/// the environment stays as it is. `now` is a variable's value in this run.
+/// start options: D3DMetal takes `D3DM_SUPPORT_DXR` when its process starts, before any code
+/// of the layer's runs, and the launcher is not run again by a restart from the menu. So the
+/// restart decides them as the launcher would, from the row as it is kept now (`ray_tracing`:
+/// the row `mac_ray_tracing` is on), and only those the launcher set of its own accord
+/// (`named`): one the user fixed in the environment stays as it is. `now` is a variable's
+/// value in this run.
 ///
 /// - `D3DM_SUPPORT_DXR`, the launcher's: 1 or 0 as the row says.
-/// - `D3DM_MTL4`, the launcher's or not set at all: 0 where the row asks for Metal 3 (and then
-///   the launcher's), else not set, which is D3DMetal's own choice.
 /// - `LARP_RT_MISS`, the launcher's (it names it on a Wine whose loader is signed): 0, every
 ///   ray traced, with host ray tracing, else not set.
 /// - `LARP_ALLOW_NO_RT`: 1 without host ray tracing, where it is not set, as the launcher gives
@@ -703,32 +695,21 @@ fn mac_restart(
     named: &[&str],
     now: impl Fn(&str) -> Option<String>,
     ray_tracing: bool,
-    metal_3: bool,
 ) -> (Vec<(&'static str, Option<&'static str>)>, String) {
     let mut vars = Vec::new();
-    let mut names: Vec<&str> = named.to_vec();
     let traced = if named.contains(&"D3DM_SUPPORT_DXR") {
         vars.push(("D3DM_SUPPORT_DXR", Some(if ray_tracing { "1" } else { "0" })));
         ray_tracing
     } else {
         now("D3DM_SUPPORT_DXR").is_some_and(|v| v.trim() == "1")
     };
-    if named.contains(&"D3DM_MTL4") || now("D3DM_MTL4").is_none() {
-        names.retain(|n| *n != "D3DM_MTL4");
-        if metal_3 {
-            vars.push(("D3DM_MTL4", Some("0")));
-            names.push("D3DM_MTL4");
-        } else {
-            vars.push(("D3DM_MTL4", None));
-        }
-    }
     if named.contains(&"LARP_RT_MISS") {
         vars.push(("LARP_RT_MISS", traced.then_some("0")));
     }
     if !traced && now("LARP_ALLOW_NO_RT").is_none() {
         vars.push(("LARP_ALLOW_NO_RT", Some("1")));
     }
-    (vars, names.join(" "))
+    (vars, named.join(" "))
 }
 
 /// The name a variable of the PC's environment has that CrossOver's Wine puts into the host's
@@ -756,7 +737,6 @@ pub(super) fn restart(s: &State) -> bool {
             &named,
             |var| std::env::var(var).ok(),
             menu::value(s, "mac_ray_tracing").as_deref() == Some("1"),
-            menu::value(s, "mac_metal").as_deref() == Some("3"),
         );
         cmd.env("LARP_SET_BY_LAUNCHER", names);
         decided = vars;
@@ -936,8 +916,6 @@ mod tests {
         assert!(!shown("mac_rays_probes", false, || true));
         assert!(shown("mac_ray_tracing", true, || false));
         assert!(shown("mac_ambient", true, || false));
-        assert!(!shown("mac_metal", false, || true));
-        assert!(shown("mac_metal", true, || false));
         assert!(!shown("mac_rays_probes", true, || false));
         assert!(shown("mac_rays_probes", true, || true));
     }
@@ -952,54 +930,33 @@ mod tests {
         // As the launcher starts it on a signed loader with the ray tracing row on.
         let launched: &[(&str, &str)] = &[("D3DM_SUPPORT_DXR", "1"), ("LARP_RT_MISS", "0")];
         let named = ["D3DM_SUPPORT_DXR", "LARP_RT_MISS"];
-        // Nothing changed: the same again, and nothing of D3DMetal's path.
-        let (vars, names) = mac_restart(&named, env(launched), true, false);
-        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1")), ("D3DM_MTL4", None), ("LARP_RT_MISS", Some("0"))]);
-        assert_eq!(names, "D3DM_SUPPORT_DXR LARP_RT_MISS");
-        // The Metal row set to Metal 3: given, and the launcher's from then on.
-        let (vars, names) = mac_restart(&named, env(launched), true, true);
-        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1")), ("D3DM_MTL4", Some("0")), ("LARP_RT_MISS", Some("0"))]);
-        assert_eq!(names, "D3DM_SUPPORT_DXR LARP_RT_MISS D3DM_MTL4");
-        // And back to Metal 4 from a run on Metal 3: taken out again.
-        let on_3: &[(&str, &str)] = &[("D3DM_SUPPORT_DXR", "1"), ("LARP_RT_MISS", "0"), ("D3DM_MTL4", "0")];
-        let named_3 = ["D3DM_SUPPORT_DXR", "LARP_RT_MISS", "D3DM_MTL4"];
-        let (vars, names) = mac_restart(&named_3, env(on_3), true, false);
-        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1")), ("D3DM_MTL4", None), ("LARP_RT_MISS", Some("0"))]);
+        // Nothing changed: the same again.
+        let (vars, names) = mac_restart(&named, env(launched), true);
+        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1")), ("LARP_RT_MISS", Some("0"))]);
         assert_eq!(names, "D3DM_SUPPORT_DXR LARP_RT_MISS");
         // The ray tracing row turned off: no ray tracing, no rays to trace, and the layer told to run without.
-        let (vars, _) = mac_restart(&named_3, env(on_3), false, true);
-        assert_eq!(
-            vars,
-            [("D3DM_SUPPORT_DXR", Some("0")), ("D3DM_MTL4", Some("0")), ("LARP_RT_MISS", None), ("LARP_ALLOW_NO_RT", Some("1"))]
-        );
-        // What the user fixed in the environment is not the launcher's: left as it is.
-        let fixed: &[(&str, &str)] = &[("D3DM_SUPPORT_DXR", "1"), ("D3DM_MTL4", "1"), ("LARP_RT_MISS", "faulting")];
-        let (vars, names) = mac_restart(&[], env(fixed), false, true);
+        let (vars, names) = mac_restart(&named, env(launched), false);
+        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("0")), ("LARP_RT_MISS", None), ("LARP_ALLOW_NO_RT", Some("1"))]);
+        assert_eq!(names, "D3DM_SUPPORT_DXR LARP_RT_MISS");
+        // What the user fixed in the environment is not the launcher's: left as it is, D3DMetal's
+        // path among it (no row decides that one).
+        let fixed: &[(&str, &str)] = &[("D3DM_SUPPORT_DXR", "1"), ("D3DM_MTL4", "0"), ("LARP_RT_MISS", "faulting")];
+        let (vars, names) = mac_restart(&[], env(fixed), false);
         assert_eq!(vars, []);
         assert_eq!(names, "");
         // A loader with no signature: the launcher names no LARP_RT_MISS, and none is given.
         let unsigned: &[(&str, &str)] = &[("D3DM_SUPPORT_DXR", "0"), ("LARP_ALLOW_NO_RT", "1")];
-        let (vars, names) = mac_restart(&["D3DM_SUPPORT_DXR"], env(unsigned), true, false);
-        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1")), ("D3DM_MTL4", None)]);
+        let (vars, names) = mac_restart(&["D3DM_SUPPORT_DXR"], env(unsigned), true);
+        assert_eq!(vars, [("D3DM_SUPPORT_DXR", Some("1"))]);
         assert_eq!(names, "D3DM_SUPPORT_DXR");
-        assert_eq!(host_variable("D3DM_MTL4"), "__CX_UNIX_D3DM_MTL4");
+        assert_eq!(host_variable("D3DM_SUPPORT_DXR"), "__CX_UNIX_D3DM_SUPPORT_DXR");
     }
 
-    /// The row for D3DMetal's path keeps what `tools/macos/larp.sh` reads (3 for Metal 3, nothing
-    /// for the default, Metal 4), names D3DMetal's own switch as what goes first, and has its
-    /// texts; and what a run asked for is read as D3DMetal reads it.
+    /// The menu has no row for D3DMetal's path (its Metal 3 path stood still in the world), and
+    /// what a run asked D3DMetal for by its own switch is read as D3DMetal reads it.
     #[test]
-    fn the_metal_row_keeps_three_or_nothing_and_a_run_is_read_as_d3dmetal_reads_it() {
-        let row = STARTS.iter().find(|s| s.key == "mac_metal").expect("the row");
-        assert_eq!(row.store, Store::Menu);
-        assert_eq!(row.first, Some("D3DM_MTL4"));
-        assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["4", "3"]);
-        assert_eq!(default_of(row), 0, "Metal 4, D3DMetal's own choice, is kept as no line at all");
-        for text in ["label", "about"] {
-            let message = format!("look.start.mac_metal.{text}");
-            assert!(larp_core::i18n::lookup(&message).is_some(), "{message} has no text");
-        }
-        assert!(larp_core::i18n::lookup("look.section.mac_gpu").is_some());
+    fn no_row_chooses_d3dmetals_path_and_a_run_is_read_as_d3dmetal_reads_it() {
+        assert!(STARTS.iter().all(|s| s.first != Some("D3DM_MTL4") && s.key != "mac_metal"));
         assert_eq!(metal_asked(None), None);
         assert_eq!(metal_asked(Some("0")), Some("Metal 3"));
         assert_eq!(metal_asked(Some(" 0")), Some("Metal 3"));
