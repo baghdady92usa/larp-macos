@@ -99,6 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.mac",
         &[
             ("look.section.mac_light", &["+mac_ray_tracing", "+mac_ambient"]),
+            ("look.section.mac_gpu", &["+mac_metal"]),
             (
                 "look.section.mac_rays",
                 &["+mac_rays_reflections", "+mac_rays_probes", "+mac_rays_gathers", "+mac_rays_sun_shadows", "+mac_rays_local_shadows", "+mac_rays_distant_shadows", "+mac_rays_cache_shadows", "+mac_rays_screen_shadows", "+mac_rays_laser_shadows", "+mac_rays_others"],
@@ -845,6 +846,13 @@ fn view(s: &mut State) -> View {
                     None => t("look.mac.rays.mixed"),
                 };
                 vec![format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&now]))]
+            } else if o.key == "mac_metal" {
+                // At the next start; and the path this run asked for, whatever the row says.
+                let mut notes = vec![t("look.console.next").to_owned()];
+                if let Some(now) = super::extra::metal_now() {
+                    notes.push(format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&now])));
+                }
+                notes
             } else {
                 vec![t("look.console.next").to_owned()]
             };

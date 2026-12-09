@@ -119,6 +119,31 @@ if [ "${1:-}" = run ]; then
         export LARP_SET_BY_LAUNCHER="D3DM_SUPPORT_DXR"
     fi
     export D3DM_SUPPORT_DXR
+    # Which of its two paths D3DMetal drives the card by is its own choice
+    # (Metal 4 where the Mac has it) unless D3DM_MTL4 says otherwise, or the
+    # settings menu's row does (F10, Mac, "Metal version"): the menu keeps
+    # it in its file and this script reads it like the row above, since
+    # D3DMetal takes this switch too when the process starts. On its Metal 3
+    # path the title ran about an eighth faster with host ray tracing on an
+    # M4 Max (docs/macos.md, 4.24). The first start after a change compiles
+    # the shaders again: D3DMetal keeps one compiled set.
+    if [ -z "${D3DM_MTL4+set}" ]; then
+        metal=
+        for menu in "$LARP_MACOS_HOME"/data/*/menu_style.ini; do
+            [ -f "$menu" ] || continue
+            case "$(sed -n 's/^ *mac_metal *= *//p' "$menu" | tr -d '\r' | tail -1)" in
+                3) metal=3 ;;
+                4) metal= ;;
+            esac
+        done
+        if [ "$metal" = 3 ]; then
+            export D3DM_MTL4=0
+            # (the launcher's own setting, from the menu's file: the menu's
+            # row is free to change it for the next start)
+            export LARP_SET_BY_LAUNCHER="${LARP_SET_BY_LAUNCHER:+$LARP_SET_BY_LAUNCHER }D3DM_MTL4"
+            echo "metal: D3DMetal's Metal 3 path, as the settings menu's row asks (D3DM_MTL4=0)"
+        fi
+    fi
     # Whether this Wine's loader has a code signature: the title's GPU page
     # faults came only without one (docs/macos.md, "A signed loader").
     loader_signed=0

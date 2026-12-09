@@ -46,6 +46,17 @@ Without a command line: `F10` in the game, tab **Mac**, the second one. The tab 
 
 After a run with ray tracing that ended in errors, start the next one fresh (section 3): once macOS ignores the title's submissions the picture stands still for good.
 
+### Metal 3 or Metal 4
+
+D3DMetal drives the GPU through Metal 4 (its own choice from macOS 27 on) or Metal 3. On an M4 Max with D3DMetal 4.0 beta 3 the title ran about an eighth faster on Metal 3 with host ray tracing, and alike without ([macos.md, 4.24](macos.md#424-d3dmetals-metal-3-path-and-how-many-pictures-the-display-takes)). `F10`, tab **Mac**, row "Metal version" keeps the choice for the next start; or, for one start:
+
+```sh
+D3DM_MTL4=0 tools/macos/larp.sh run "$TITLE" --execute --console series-x    # Metal 3
+D3DM_MTL4=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x    # Metal 4
+```
+
+The first start after a change compiles the shaders again, about three minutes on a dark first screen. With generated frames, pick the count so that the title's rate times it stays under 60: four up to 15 frames a second, three up to 20, two up to 30.
+
 ## 3. Stop, and make sure one copy runs
 
 ```sh
