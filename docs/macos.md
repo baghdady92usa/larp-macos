@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,329 passed, 0 failed, 53 ignored (2026-12-10, on upstream 0d7bfe4b; one of upstream's new tests expects a depth format to have no buffer support on any host, which D3DMetal says it has: the test takes the host's word here); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,331 passed, 0 failed, 53 ignored (2026-12-10, on upstream 0d7bfe4b; one of upstream's new tests expects a depth format to have no buffer support on any host, which D3DMetal says it has: the test takes the host's word here); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -404,6 +404,18 @@ What was measured (2026-12-09 and 10, upstream 0d7bfe4b). Offline, with the prog
 
 Not seen yet: the lot itself with its ground drawn (the places reached did not show it), and the second street the user named.
 
+### 4.27 The shadow classifier's atlas test is passed over
+
+The dark squares of 7.7, as they were in the town: by day the sun's light arrived only in a patch around the player (the nearest shadow cascade's footprint, a slanted square on the ground), and around it lay a band of whole tiles of 16 by 16 pixels left dark, their edges in stair steps, on roofs, streets and grass that nothing shadows; farther off the picture was right again. Read at first as the stepped edges of buildings' shadows.
+
+What the tiles are (2026-12-10, a roof at noon, the tile programs' outputs dumped by a diagnostics build): tiles no `CS_ShadowRenderTiled*` program renders. `CS_ShadowTileClassify` gives each tile to one of the eighteen or to none, and a copy of the main program made to paint grey whatever it is given left the dark tiles untouched; with that program left out the lit patch goes too, and nothing else draws either. So the classifier drops tiles the sun lights.
+
+The cause and the cure are 6e656f73's, found on this branch's build on a Mac mini M4 Pro and reported upstream (issue `#4979`): from 0x1898 the classifier has an optional test that projects a tile into its cascade, samples the min/max atlas of the shadow maps at the level its footprint asks for, and clears the tile's seed where the tile lies behind the greatest depth found. Under D3DMetal that test rejects lit tiles in the ring past the nearest cascade (which has its own exemption). On a host that counts as Metal the branch into the test's skip is now taken always (one word of the program's console code, `crates/larp-shader/src/emit/by_hash/code_metal.rs`, a table of its own beside `CODE` since the row is for this host alone): every tile reaches a program. Tiles the test would rightly drop are rendered too and come out shadowed, as the cleared mask had them.
+
+What was measured: the title's code has the word the row replaces (length 11,072, the key's FNV, `s_cbranch_execz` at 0x1898), read from the archive. At noon on the roof, on grass, on three other roofs and at the house's deck at 9, 12 and 16 o'clock the dark tiles are gone and the shadows of the man, the railings and the trees are as before; the same places had them before the change. The frame rate at the roof, a minute each in the play camera: 14.47 with the row (13.4 to 15.9 over 12 lines), 14.62 without (13.2 to 16.3): no difference that one run each can show. No error of the card's in the runs.
+
+Not known: what is wrong in what the test reads. The atlas is made by `CS_ComputeMinMax`, `CS_MinMaxDilate5x5`, `3x3` and `1x1` and `CS_MinMaxGenerateMipMaps`; the coarser levels are the suspect (the last builds each from the values of lanes 0, 4, 32 and 36 of a wave of 64). The frame dump keeps level 0 alone, in 8 bits, which shows nothing of it. When the atlas is right the row goes, and the tiles the test rightly drops are saved again.
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -659,6 +671,8 @@ top -l 1 -n 0 | grep PhysMem                         # tens of GB in the compres
 ```
 
 ### 7.7 Dark squares on sunlit foliage
+
+**Since 2026-12-10 the squares seen here and in the town are gone: 4.27.** They were tiles the shadow classifier gave to no program, not shadows: its test against the min/max atlas of the cascades rejects lit tiles under D3DMetal, and is passed over now. What follows is the record of the search before that was known, kept for what it rules out; where it says a square is "of the sun's shadow" or of one of six programs, read it with 4.27 (a tile the classifier drops is dark whichever program would have rendered it). Whether the approximate form of the six (below) still leaves steps of its own along real shadows' edges has not been looked at closely since; none shows in the pictures of 4.27.
 
 In sunlight the plants by the house's deck, and the palms' trunks when the sun stands low, carry dark squares, other ones in every frame. Looked into on 2026-12-09 (upstream 447b9cb1, a sunlit morning on the deck, the start's own shot with nobody at the pad, pictures saved whole at 3840x2160 from a render of 1920x1088). Not solved. What is known:
 
