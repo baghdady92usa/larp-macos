@@ -422,6 +422,29 @@ Without those heaps the same first start made two or three pipelines a second fo
 
 The frame rates of the playable scene at other sizes are not in the table: those runs, with host ray tracing, ended in the GPU errors of 7.1 before they could be measured.
 
+**What each switch is worth** (2026-12-09, upstream 9135afc8; the deck's start shot in the morning, 7,300 to 7,500 draws a frame, nobody at the pad, the median of the frame lines of 45 s in a start of its own each; the card full in every row but one; the first row came out 14.5, 14.6 and 14.5 over forty minutes):
+
+| Setting | The title's frames a second |
+|---|---|
+| 3840x2160 from 1920x1088, host ray tracing, generated frames 4x (MVFG) | 14.5 |
+| the same without generated frames | 15.4 |
+| the same as a Series S (`--console series-s`) | 15.6 |
+| the same with 35 of the title's own quality settings at low or off | 16.0 |
+| 3840x2160 from 1280x720 | 17.4 |
+| 2560x1440 from 1712x960 | 15.1 (the first start after a rebuild) |
+| 2560x1440 from 1488x832 | 17.0 |
+| 2560x1440 from 1280x720 | 19.0 |
+| no host ray tracing, 3840x2160 from 1920x1088 | 18.1 |
+| no host ray tracing, 2560x1440 from 1712x960 | 19.4 (one page fault of the card in the start) |
+| no host ray tracing, 3840x2160 from 1280x720 | 20.8 |
+| no host ray tracing, 2560x1440 from 1280x720 | 22.4 |
+| the same without generated frames | 25.8 |
+| the same as a Series S | 20.7, the card 87 to 90% busy |
+
+In milliseconds of the 69 a frame takes: host ray tracing 14, the render size from 1088 to 720 lines 11 to 12, the output from 2160 to 1440 lines 5, generated frames 4, the title's quality settings 6 to 7 together. Nothing reaches the title's cap of 30 here. The profile of 6.3 at the first row's setting: compute 42 ms over 574 pipelines (the layer's own frame generator 3.9 ms in three dispatches, the eighty `CS_RaytracingResolve` 4.9 ms together, no other program over a millisecond), render stages 19, copies 7 (some 10,000 from buffer to buffer a frame), structure builds 1.5. Where the scene's draws rise to 12,000 and more the rate falls to about 10 with the card 85% busy: there the card is not the limit.
+
+Three things that might have lowered the card's work were tried at the first row's setting and did not: every list of a submission in one call (`LARP_LISTS_TOGETHER=1`, 256 commits a frame otherwise: 14.0); upstream's open pull request 772 (redundant group barriers of the 32-lane forms left out, `LARP_W32_BARRIER_OPT=1`: 14.5); and its 3656 (16-bit floats as the host's own, which D3DMetal says it has: 13.4 and 14.1).
+
 **By night** (2026-12-08, upstream 9b3d8db9; the shot the title starts the game on, a car park before a row of shops, left alone; 3840x2160, generated frames 4x, every ray traced, a signed loader). The title's frames fall from 17 a second at dusk (1920x1088; 20 to 21 at 1280x720) to between 8 and 11 once night has fallen, two and a half to three minutes in, at either render size, and the card is then 77 to 86% busy where it was full at dusk. It is not the rays: with every family of rays missing the shot had 9.4 a second, with every one traced 7.9 to 10.6 (4.23). Nor is it the card's work as the profile of 6.3 counts it: half a minute of it at dusk and half a minute by night, in one run, gave 42 and 47 ms of compute a frame, 3.9 and 5.9 ms of buffer copies and the render passes as before (the programs that resolve the traced light 5.9 and 8.2 ms, in 70 and 97 pipelines): a tenth more work where the frame takes twice as long. Under the profile the draws went from 6,300 to 12,500 a frame, in 250 to 270 commits. So by night the frame waits for something that is not the card: the title's threads under Rosetta, or the layer's work on them, with more lights and more of their passes to record. Which of the two was not found.
 
 ### 6.3 Where the GPU's time goes
