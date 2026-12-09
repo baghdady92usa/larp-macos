@@ -79,6 +79,10 @@
 //!       level built again). It prints the longest candidate loop and how many rays the
 //!       loop's own end ended
 //!
+//!   wine .../order.exe wbi
+//!       does the host carry out `WriteBufferImmediate`, and in a list's order? (The layer
+//!       zeroes a list's indirect-work budget with it.) And a copy of zeros in its place?
+//!
 //! One case a process for the last four: a fault ends more than the case.
 //!
 //! The first: does work on a D3D12 queue see what earlier lists on the same queue wrote?
@@ -1735,6 +1739,117 @@ float4 ps(float4 p : SV_Position) : SV_Target {
         let mut read = std::ptr::null_mut();
         back.Map(0, None, Some(&mut read)).unwrap();
         let read = read.cast::<u32>();
+
+        // Whether the host carries out `WriteBufferImmediate` (`ID3D12GraphicsCommandList2`), and
+        // where in a list's order: the layer zeroes a list's indirect-work budget with it at the
+        // first clamp of every recording (`HostList::zero_card_budget`), the clamps add to the
+        // word after it, and the list's end copies the words out. `wbi`: sixteen words set to
+        // 1000 and up by a list of its own; then one list writes zeros to the first ten words
+        // and 43981 to the thirteenth, runs `adds` dispatches that each add one to the second
+        // word, and copies the words back.
+        if std::env::args().nth(1).as_deref() == Some("wbi") {
+            let words = buffer(&device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let (alloc, list) = gpu.list();
+            let list2 = list.cast::<ID3D12GraphicsCommandList2>();
+            println!("the list has ID3D12GraphicsCommandList2: {}", list2.is_ok());
+            let Ok(list2) = list2 else { return };
+            let at = words.GetGPUVirtualAddress();
+            let mut writes: Vec<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER> =
+                (0..10u64).map(|i| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + i * 4, Value: 0 }).collect();
+            writes.push(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + 48, Value: 43981 });
+            for adds in [0u32, 3] {
+                for round in 0..3 {
+                    for i in 0..16 {
+                        *written.add(i) = 1000 + i as u32;
+                    }
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.CopyBufferRegion(&words, 0, &upload, 0, 64);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list2.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None);
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&count);
+                    list.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(1, at);
+                    for _ in 0..adds {
+                        list.Dispatch(1, 1, 1);
+                    }
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 0, &words, 0, 64);
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                    let got: Vec<u32> = (0..16).map(|i| *read.add(i)).collect();
+                    let want: Vec<u32> = (0..16u32).map(|i| match i {
+                        1 => adds,
+                        0..=9 => 0,
+                        12 => 43981,
+                        _ => 1000 + i,
+                    }).collect();
+                    println!(
+                        "{adds} adds after the write, round {round}: {} {:?}",
+                        if got == want { "as D3D12 says:" } else { "NOT as D3D12 says (the zeros, the adds, 43981 at the thirteenth):" },
+                        got
+                    );
+                }
+            }
+            // The same with the zeros copied from an upload buffer in place of the call, as the
+            // layer zeroes the budget where the call writes nothing.
+            let zeros = buffer(&device, 64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut zero_bytes = std::ptr::null_mut();
+            zeros.Map(0, None, Some(&mut zero_bytes)).unwrap();
+            std::ptr::write_bytes(zero_bytes.cast::<u8>(), 0, 64);
+            for adds in [0u32, 3] {
+                for round in 0..3 {
+                    for i in 0..16 {
+                        *written.add(i) = 1000 + i as u32;
+                    }
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.CopyBufferRegion(&words, 0, &upload, 0, 64);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyBufferRegion(&words, 0, &zeros, 0, 40);
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&count);
+                    list.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(1, at);
+                    for _ in 0..adds {
+                        list.Dispatch(1, 1, 1);
+                    }
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&back, 0, &words, 0, 64);
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                    let got: Vec<u32> = (0..16).map(|i| *read.add(i)).collect();
+                    let want: Vec<u32> = (0..16u32).map(|i| match i {
+                        1 => adds,
+                        0..=9 => 0,
+                        _ => 1000 + i,
+                    }).collect();
+                    println!(
+                        "{adds} adds after a copy of zeros, round {round}: {} {:?}",
+                        if got == want { "as D3D12 says:" } else { "NOT as D3D12 says (ten zeros, the adds in the second):" },
+                        got
+                    );
+                }
+            }
+            return;
+        }
 
         // A small render target: a clear of it in list B puts a render pass ahead of B's reads.
         let target = {

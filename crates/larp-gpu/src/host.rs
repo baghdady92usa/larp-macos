@@ -4768,6 +4768,45 @@ static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// all.
 static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a list zeroes the card's copy of its indirect budget by a copy
+/// of zeros in place of `WriteBufferImmediate`
+/// ([`HostList::zero_card_budget`]). So on a Mac host: the lists of Apple's
+/// D3DMetal offer `ID3D12GraphicsCommandList2` and carry no
+/// `WriteBufferImmediate` out (4.0 beta 3, on both of its Metal paths;
+/// `tools/macos/probes/order`, mode `wbi`: the words keep what they held).
+/// The card's copy was then never zeroed, each recording added to what the
+/// ones before it had spent, and once a list had spent the whole budget in
+/// all (some twenty minutes into the world) every indirect draw and
+/// dispatch recorded in it ran empty for the rest of the run: targets that
+/// are written tile by tile kept the pictures of earlier frames.
+fn budget_zeroed_by_copy(mac: bool) -> bool {
+    mac
+}
+
+/// The bytes of the budget's words (ten words, as
+/// [`HostList::zero_card_budget`] zeroes and [`HostList::card_budget_out`]
+/// copies out), all zero, in an upload buffer made once: what the copy of
+/// [`budget_zeroed_by_copy`] reads.
+fn zero_words() -> Option<&'static ID3D12Resource> {
+    struct Zeros(ID3D12Resource);
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Zeros {}
+    // SAFETY: as above.
+    unsafe impl Sync for Zeros {}
+    static ZEROS: OnceLock<Option<Zeros>> = OnceLock::new();
+    ZEROS
+        .get_or_init(|| {
+            let (buffer, data) = host()?.upload_buffer(Pool::Bind, 64)?;
+            // SAFETY: the buffer's own bytes, mapped whole; a piece of an
+            // upload heap holds what it held before.
+            unsafe { std::ptr::write_bytes(data, 0, 64) };
+            name(&buffer, || "zeros for the indirect budgets".to_owned());
+            Some(Zeros(buffer))
+        })
+        .as_ref()
+        .map(|z| &z.0)
+}
+
 /// `LARP_GPU_TIMING`: whether the timing run is on. In every build a
 /// queue's submissions then wait for the card one by one ([`late`] is off).
 /// In a diagnostics build each list of a submission also runs and is timed
@@ -14262,10 +14301,14 @@ impl HostList {
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
+    /// The zeros are written by the list itself (`WriteBufferImmediate`),
+    /// or copied from [`zero_words`] where the host writes nothing that way
+    /// ([`budget_zeroed_by_copy`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
+        let copied = if budget_zeroed_by_copy(larp_core::host::on_macos()) { zero_words() } else { None };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -14273,14 +14316,18 @@ impl HostList {
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // common state at the start of every recording. The zeros' buffer
+        // is an upload buffer, a copy's source as it stands.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            match copied {
+                Some(source) => self.list.CopyBufferRegion(card, 0, source, 0, 4 * zeros.len() as u64),
+                None => list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None),
+            }
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -17382,6 +17429,16 @@ mod meter_tests {
             !lines.iter().any(|l| l.starts_with("  Reflex")),
             "{lines:#?}"
         );
+    }
+
+    /// A Mac host's lists write nothing with `WriteBufferImmediate`: the
+    /// budget's zeros are copied there, or the words would add up over the
+    /// run and a list that had spent them all would run no indirect record
+    /// again.
+    #[test]
+    fn a_mac_host_zeroes_the_indirect_budget_by_a_copy() {
+        assert!(budget_zeroed_by_copy(true), "Apple's D3DMetal carries no WriteBufferImmediate out");
+        assert!(!budget_zeroed_by_copy(false), "elsewhere the list writes the zeros itself");
     }
 
     #[test]
