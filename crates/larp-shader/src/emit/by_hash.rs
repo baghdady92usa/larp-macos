@@ -52,6 +52,11 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The stretches replaced on a host that counts as Metal (`super::host_counts_as_metal`: Apple's
+/// D3DMetal) and on no other, whatever its waves: what the title's code needs there alone. A
+/// row's `every_host` is not read.
+pub(crate) const CODE_ON_METAL: &[Code] = include!("by_hash/code_metal.rs");
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -61,9 +66,15 @@ const S_NOP: u32 = 0xBF80_0000;
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_on((code.len(), code_key(code)), super::host_uses_wave32(), super::host_counts_as_metal())
+}
+
+/// [`code_rules`] for the code of this key (its length and FNV-1a) on a host of 32-lane waves
+/// or not, that counts as Metal or not: [`CODE`]'s rows for it, then [`CODE_ON_METAL`]'s.
+fn code_rules_on((len, fnv): (usize, u64), wave32: bool, metal: bool) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
+        .filter(move |r| r.every_host || wave32)
+        .chain(CODE_ON_METAL.iter().filter(move |_| metal))
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
 
@@ -780,6 +791,39 @@ mod tests {
                 .map(|h| format!("{h:016x}"))
                 .collect();
             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    /// The tile classifier's rejection by the min/max atlas is passed over on a host that
+    /// counts as Metal, whatever its waves, and on no other: there the title's code runs as it
+    /// is. The row is one word, a branch to where the test's own skip goes.
+    #[test]
+    fn the_shadow_classifiers_atlas_test_is_passed_over_on_metal_alone() {
+        let classifier = (11_072, 0xc76d_ec7e_ee91_9276);
+        for wave32 in [false, true] {
+            let on_metal: Vec<_> = code_rules_on(classifier, wave32, true).collect();
+            assert_eq!(on_metal.len(), 1);
+            assert_eq!((on_metal[0].from, on_metal[0].to, on_metal[0].words), (0x1898, 0x189c, &[0xBF82_0092u32][..]));
+            assert_eq!(code_rules_on(classifier, wave32, false).count(), 0);
+        }
+        // s_branch (0xBF82) and s_cbranch_execz (0xBF88) take the same 16-bit count of words.
+        assert_eq!(0x1898 + 4 + 4 * (0xBF82_0092u32 & 0xffff) as usize, 0x1ae4);
+    }
+
+    /// A row of either table lies within its program's code, on whole words, with no more
+    /// words than its stretch holds, and no two rows of one program overlap.
+    #[test]
+    fn replaced_stretches_lie_within_their_programs() {
+        let rows: Vec<&Code> = CODE.iter().chain(CODE_ON_METAL).collect();
+        for r in &rows {
+            assert!(r.from < r.to && r.to <= r.len && r.from % 4 == 0 && r.to % 4 == 0, "{:#x}..{:#x} of {}", r.from, r.to, r.len);
+            assert!(4 * r.words.len() <= r.to - r.from, "{:#x}..{:#x} of {}", r.from, r.to, r.len);
+        }
+        for (i, a) in rows.iter().enumerate() {
+            for b in &rows[i + 1..] {
+                let same = (a.len, a.fnv) == (b.len, b.fnv);
+                assert!(!same || a.to <= b.from || b.to <= a.from, "{:#x}..{:#x} and {:#x}..{:#x} of {}", a.from, a.to, b.from, b.to, a.len);
+            }
         }
     }
 
