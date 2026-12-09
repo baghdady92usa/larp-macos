@@ -38,6 +38,9 @@
 //!       atomic add on a word of the group's memory by every thread, each wave taking what
 //!       its lane 0 found (`meet.hlsl`, for groups of 64, 128 and 256 threads, with and
 //!       without the wave size pinned to 32)
+//!   wine .../order.exe formats
+//!       what the host says of each format as a buffer view's (`CheckFeatureSupport`): the
+//!       layer leaves a typed buffer view null whose format has no BUFFER support there
 //!   wine .../order.exe waveops
 //!       the wave operations a lane-pair program is made of (all and any true, ballots, reads
 //!       at a lane and of the first, least and greatest of floats), each against an answer
@@ -205,6 +208,36 @@ fn main() {
 
         // How the host makes waves. Every thread of four groups stores twelve words
         // (`waves.hlsl`); the threads that read the same first lane are one wave.
+        // What the host says of each format as a buffer view's: the layer leaves a typed buffer
+        // view null whose format has no BUFFER support by this query (upstream #4179). `formats`.
+        if std::env::args().nth(1).as_deref() == Some("formats") {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT, D3D12_FEATURE_FORMAT_SUPPORT, D3D12_FORMAT_SUPPORT1_BUFFER,
+                D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+            let (mut with, mut without, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+            for f in 1..=132i32 {
+                let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(f), ..Default::default() };
+                let asked = device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    size_of_val(&support) as u32,
+                );
+                if asked.is_err() {
+                    refused.push(f);
+                } else if support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0 {
+                    with.push((f, support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0));
+                } else {
+                    without.push((f, support.Support1.0));
+                }
+            }
+            println!("formats 1 to 132 by CheckFeatureSupport(FORMAT_SUPPORT):");
+            println!("  with BUFFER support ({}; * also typed unordered access): {}", with.len(), with.iter().map(|(f, u)| format!("{f}{}", if *u { "*" } else { "" })).collect::<Vec<_>>().join(" "));
+            println!("  without ({}; format:Support1): {}", without.len(), without.iter().map(|(f, s)| format!("{f}:{s:#x}")).collect::<Vec<_>>().join(" "));
+            println!("  the query refused ({}): {:?}", refused.len(), refused);
+            return;
+        }
         if std::env::args().nth(1).as_deref() == Some("waves") {
             const GROUPS: usize = 4;
             const WORDS: usize = 12;
