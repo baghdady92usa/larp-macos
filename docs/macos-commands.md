@@ -48,7 +48,7 @@ After a run with ray tracing that ended in errors, start the next one fresh (sec
 
 ### Metal 3 or Metal 4
 
-D3DMetal drives the GPU through Metal 4 (its own choice from macOS 27 on) or Metal 3. On an M4 Max with D3DMetal 4.0 beta 3 the title ran about an eighth faster on Metal 3 with host ray tracing, and alike without ([macos.md, 4.24](macos.md#424-d3dmetals-metal-3-path-and-how-many-pictures-the-display-takes)). `F10`, tab **Mac**, row "Metal version" keeps the choice for the next start (the menu's own "Restart" on its Display tab is such a start); or, for one start:
+D3DMetal drives the GPU through Metal 4 (its own choice from macOS 27 on) or Metal 3. On an M4 Max with D3DMetal 4.0 beta 3 the title ran about an eighth faster on Metal 3 with host ray tracing, and alike without; but on Metal 3 it also stood still once, seven minutes into the world, so Metal 4 is the one to play on for now ([macos.md, 4.24](macos.md#424-d3dmetals-metal-3-path-and-how-many-pictures-the-display-takes)). `F10`, tab **Mac**, row "Metal version" keeps the choice for the next start (the menu's own "Restart" on its Display tab is such a start); or, for one start:
 
 ```sh
 D3DM_MTL4=0 tools/macos/larp.sh run "$TITLE" --execute --console series-x    # Metal 3

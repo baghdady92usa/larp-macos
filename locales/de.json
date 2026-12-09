@@ -160,7 +160,7 @@
         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
         "look.start.mac_ambient.about": "Der Ersatz für das indirekte Raytracing-Licht des Spiels: aus dem Bild geschätzt, ein konstantes Licht oder keines (Innenräume sind dann fast schwarz). Läuft ohne Raytracing des Hosts, und mit ihm, solange die Strahlen der Lichtsonden ins Leere gehen.",
         "look.start.mac_ambient.label": "Umgebungslicht",
-        "look.start.mac_metal.about": "Welcher der beiden Pfade von Apples D3DMetal die GPU ansteuert: Metal 4, seine eigene Wahl ab macOS 27, oder Metal 3. Auf einem M4 Max mit D3DMetal 4.0 Beta 3 gemessen, lief das Spiel mit Raytracing des Hosts unter Metal 3 etwa ein Achtel schneller; ohne waren beide gleich. Beim ersten Start nach einem Wechsel werden die Shader neu kompiliert, etwa drei Minuten lang.",
+        "look.start.mac_metal.about": "Welcher der beiden Pfade von Apples D3DMetal die GPU ansteuert: Metal 4, seine eigene Wahl ab macOS 27, oder Metal 3. Auf einem M4 Max mit D3DMetal 4.0 Beta 3 gemessen, lief das Spiel mit Raytracing des Hosts unter Metal 3 etwa ein Achtel schneller; ohne waren beide gleich. Unter Metal 3 blieb es aber auch einmal nach sieben Minuten in der Welt stehen. Beim ersten Start nach einem Wechsel werden die Shader neu kompiliert, etwa drei Minuten lang.",
         "look.start.mac_metal.label": "Metal-Version",
         "look.start.mac_ray_tracing.about": "Fordert Raytracing von Apples D3DMetal an: die eigene Beleuchtung, Schatten und Spiegelungen des Spiels. Noch nicht stabil: Die GPU meldet nach einigen Minuten Fehler, und das Bild steht dann bis zum Neustart still. Aus: Ein Umgebungslicht springt ein.",
         "look.start.mac_ray_tracing.label": "Raytracing des Hosts",

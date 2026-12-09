@@ -157,7 +157,7 @@
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
         "look.start.mac_ambient.about": "Oyunun izlenen dolaylı ışığının yerine geçen ışık: görüntüden tahmin edilir, tek bir sabit ışık olur ya da hiç olmaz (iç mekânlar o zaman neredeyse siyahtır). Ana makine ışın izleme olmadan çalışır; onunla da ışık sondalarının ışınları ıskaladığı sürece çalışır.",
         "look.start.mac_ambient.label": "Ortam ışığı",
-        "look.start.mac_metal.about": "Apple’ın D3DMetal’inin iki yolundan hangisinin GPU’yu sürdüğü: macOS 27 ve sonrasında kendi seçimi olan Metal 4 ya da Metal 3. D3DMetal 4.0 beta 3 ile bir M4 Max’te ölçüldüğünde oyun, ana makine ışın izleme açıkken Metal 3 ile yaklaşık sekizde bir daha hızlı çalıştı; kapalıyken ikisi aynıydı. Değişiklikten sonraki ilk başlatmada gölgelendiriciler yeniden derlenir; bu yaklaşık üç dakika sürer.",
+        "look.start.mac_metal.about": "Apple’ın D3DMetal’inin iki yolundan hangisinin GPU’yu sürdüğü: macOS 27 ve sonrasında kendi seçimi olan Metal 4 ya da Metal 3. D3DMetal 4.0 beta 3 ile bir M4 Max’te ölçüldüğünde oyun, ana makine ışın izleme açıkken Metal 3 ile yaklaşık sekizde bir daha hızlı çalıştı; kapalıyken ikisi aynıydı. Metal 3 ile oyun, dünyada yedi dakikadan sonra bir kez de dondu. Değişiklikten sonraki ilk başlatmada gölgelendiriciler yeniden derlenir; bu yaklaşık üç dakika sürer.",
         "look.start.mac_metal.label": "Metal sürümü",
         "look.start.mac_ray_tracing.about": "Apple’ın D3DMetal’inden ışın izleme ister: oyunun kendi aydınlatması, gölgeleri ve yansımaları. Henüz kararlı değil: GPU birkaç dakika sonra hata verir ve görüntü yeniden başlatana kadar donar. Kapalıyken yerini bir ortam ışığı alır.",
         "look.start.mac_ray_tracing.label": "Ana makine ışın izleme",
