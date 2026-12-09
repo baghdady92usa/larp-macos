@@ -38,6 +38,10 @@
 //!       atomic add on a word of the group's memory by every thread, each wave taking what
 //!       its lane 0 found (`meet.hlsl`, for groups of 64, 128 and 256 threads, with and
 //!       without the wave size pinned to 32)
+//!   wine .../order.exe path [spawn <value>]
+//!       which of D3DMetal's two paths the device is on, by its tiled resources tier (2 on
+//!       Metal 4, see what it prints for D3DM_MTL4=0), and with `spawn` whether a variable
+//!       named `__CX_UNIX_D3DM_MTL4` in a new process's PC environment reaches D3DMetal there
 //!   wine .../order.exe formats
 //!       what the host says of each format as a buffer view's (`CheckFeatureSupport`): the
 //!       layer leaves a typed buffer view null whose format has no BUFFER support there
@@ -208,6 +212,62 @@ fn main() {
 
         // How the host makes waves. Every thread of four groups stores twelve words
         // (`waves.hlsl`); the threads that read the same first lane are one wave.
+        // Which of D3DMetal's paths this process is on, by what the device then offers, and
+        // whether a variable given to a new process of Wine's reaches D3DMetal there. `path`
+        // prints the device's tiled resources tier and what else differs; `path spawn <value>`
+        // starts `path` again as a process of its own with `__CX_UNIX_D3DM_MTL4=<value>` in its
+        // PC environment (CrossOver's Wine puts such a variable into the new process's host
+        // environment, where D3DMetal reads `D3DM_MTL4`; an empty value takes it out).
+        if std::env::args().nth(1).as_deref() == Some("path") {
+            use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS};
+            if std::env::args().nth(2).as_deref() == Some("spawn") {
+                let value = std::env::args().nth(3).unwrap_or_default();
+                let status = std::process::Command::new(std::env::current_exe().expect("this program"))
+                    .arg("path")
+                    .env("__CX_UNIX_D3DM_MTL4", &value)
+                    .status()
+                    .expect("the new process");
+                println!("the process started with __CX_UNIX_D3DM_MTL4={value:?} ended with {status}");
+                return;
+            }
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .expect("the device's options");
+            // The device's options are the same on both paths (tiled resources tier 2 on either),
+            // so the path is told by what the process holds once the device is made: D3DMetal's
+            // Metal 4 path reserves address space its Metal 3 path does not.
+            #[repr(C)]
+            #[derive(Default)]
+            struct Counters {
+                cb: u32,
+                page_fault_count: u32,
+                peak_working_set_size: usize,
+                working_set_size: usize,
+                quota_peak_paged_pool_usage: usize,
+                quota_paged_pool_usage: usize,
+                quota_peak_non_paged_pool_usage: usize,
+                quota_non_paged_pool_usage: usize,
+                pagefile_usage: usize,
+                peak_pagefile_usage: usize,
+                private_usage: usize,
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> isize;
+                fn K32GetProcessMemoryInfo(process: isize, counters: *mut Counters, cb: u32) -> i32;
+            }
+            let mut counters = Counters { cb: size_of::<Counters>() as u32, ..Default::default() };
+            let read = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0;
+            println!(
+                "D3DM_MTL4 as this process's PC environment has it: {:?}; tiled resources tier {}; the process's private bytes with the device made: {} MB{}",
+                std::env::var("D3DM_MTL4").ok(),
+                options.TiledResourcesTier.0,
+                counters.pagefile_usage >> 20,
+                if read { "" } else { " (not read)" },
+            );
+            return;
+        }
         // What the host says of each format as a buffer view's: the layer leaves a typed buffer
         // view null whose format has no BUFFER support by this query (upstream #4179). `formats`.
         if std::env::args().nth(1).as_deref() == Some("formats") {

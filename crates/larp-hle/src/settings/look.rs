@@ -396,7 +396,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 if act & CONFIRM != 0 {
                     if !armed {
                         s.menu.note = Some(t("look.restart.again").to_owned());
-                    } else if !super::extra::restart() {
+                    } else if !super::extra::restart(s) {
                         s.menu.note = Some(t("look.restart.failed").to_owned());
                     }
                 }

@@ -156,8 +156,13 @@ if [ "${1:-}" = run ]; then
     # shadows show in blocks, and on a signed loader the faults do not come:
     # there every ray is traced. It is the launcher's own choice, named as
     # such, so the menu's rows for the families still go before it.
-    if [ "$D3DM_SUPPORT_DXR" = 1 ] && [ -z "${LARP_RT_MISS+set}" ] && [ "$loader_signed" = 1 ]; then
-        export LARP_RT_MISS=0
+    # (It is named as the launcher's on a signed loader whether or not it is
+    # given now: a restart from the menu decides it again by the ray tracing
+    # row as it is then, `larp_hle::settings`, `mac_restart`.)
+    if [ -z "${LARP_RT_MISS+set}" ] && [ "$loader_signed" = 1 ]; then
+        if [ "$D3DM_SUPPORT_DXR" = 1 ]; then
+            export LARP_RT_MISS=0
+        fi
         export LARP_SET_BY_LAUNCHER="${LARP_SET_BY_LAUNCHER:+$LARP_SET_BY_LAUNCHER }LARP_RT_MISS"
     fi
     # Which of the title's rays are answered as misses in the layer's own
