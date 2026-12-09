@@ -25,6 +25,20 @@
 //!       and a group barrier leave of it (`waves.hlsl`, three times as DXIL in ORDERTEST_DXIL).
 //!       The layer's 32-lane forms of a console wave of 64 rest on it
 //!
+//!   wine .../order.exe pun [float]
+//!       a typed buffer view of unsigned integers (or, with `float`, of floats) loaded, stored
+//!       and marked by a program that declares it as floats, which is how the translation
+//!       passes a title's packed words; and atomic adds, ors and greatest on such a view by
+//!       4,096 threads (`pun.hlsl`, twice as DXIL in ORDERTEST_DXIL)
+//!   wine .../order.exe shared
+//!       a group's shared words across group barriers: does every thread of a console wave of
+//!       64 read what one of them stored (`shared.hlsl`)
+//!   wine .../order.exe meet
+//!       how the host waves of a group count themselves in the layer's lane-pair form: an
+//!       atomic add on a word of the group's memory by every thread, each wave taking what
+//!       its lane 0 found (`meet.hlsl`, for groups of 64, 128 and 256 threads, with and
+//!       without the wave size pinned to 32)
+//!
 //!   wine .../order.exe bias
 //!       a sampler's level bias (MipLODBias), which a title sets below zero while an upscaler
 //!       renders small: is it applied to a draw's Sample, from a sampler heap and from a static
@@ -289,6 +303,374 @@ fn main() {
                             let w: Vec<String> = (0..WORDS).map(|i| format!("{:x}", word(group, t, i))).collect();
                             println!("    thread {t:3}: {}", w.join(" "));
                         }
+                    }
+                }
+            }
+            return;
+        }
+
+        // What a typed buffer view of unsigned integers gives a program that declares it as
+        // floats, which is how the layer's translation reads and stores a title's packed words,
+        // and what atomic operations on such a view do (`pun.hlsl`, twice as DXIL in
+        // ORDERTEST_DXIL). `pun [float]`: the view's format, R32_UINT unless R32_FLOAT is asked.
+        if std::env::args().nth(1).as_deref() == Some("pun") {
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+            const N: usize = 256;
+            const THREADS: usize = 4096;
+            const SHARED: usize = 3 * N;
+            const WORDS: usize = SHARED + 16 + THREADS;
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of pun-float4.dxil and pun-uint.dxil");
+            let float_view = std::env::args().nth(2).as_deref() == Some("float");
+            let format = if float_view { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R32_UINT };
+            // The words: what floats make special, then a tile's place with each flag bit alone
+            // and some together (x, y << 8, flags << 16), then any.
+            let mut patterns: Vec<u32> = vec![
+                0, 1, 0x4000, 0x2135, 0x0001_0000, 0x007f_ffff, 0x0080_0000, 0x3f80_0000, 0x7f7f_ffff, 0x7f80_0000, 0x7f80_0001, 0x7fa0_0000,
+                0x7fc0_0000, 0x7fc0_0001, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0x807f_ffff, 0xff80_0000, 0xff80_0001, 0xffc0_0000, 0xffff_ffff,
+            ];
+            for bit in 0..16u32 {
+                patterns.push(0x2135 | 1 << (16 + bit));
+            }
+            for flags in [0x0003u32, 0x00ff, 0x7f80, 0x7f81, 0xff80, 0xffff, 0x4001, 0x8001] {
+                patterns.push(0x2135 | flags << 16);
+            }
+            let mut seed = 0x1234_5678u32;
+            while patterns.len() < N {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                patterns.push(seed);
+            }
+            let kind = |w: u32| match (w >> 23 & 0xff, w & 0x7f_ffff) {
+                (0, 0) => "a zero",
+                (0, _) => "a denormal",
+                (0xff, 0) => "an infinity",
+                (0xff, m) if m & 0x40_0000 == 0 => "a signalling NaN",
+                (0xff, _) => "a quiet NaN",
+                _ => "a number",
+            };
+            let ranges = [D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 }];
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: ranges.as_ptr() } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            println!("a typed buffer view of {} over {WORDS} words", if float_view { "R32_FLOAT" } else { "R32_UINT (as the title's)" });
+            for (file, declared, atomics) in [("pun-float4.dxil", "RWBuffer<float4>, as the translation declares it", false), ("pun-uint.dxil", "RWBuffer<uint>", true)] {
+                let code = std::fs::read(std::path::Path::new(&folder).join(file)).unwrap_or_else(|_| panic!("{file} in ORDERTEST_DXIL"));
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                    .expect("the pipeline of a pun DXIL");
+                // The words as the processor leaves them: the patterns to load, a filler the
+                // stores go over, the patterns to mark, and zeros for the atomics.
+                let mut first = vec![0u32; WORDS];
+                for i in 0..N {
+                    first[i] = patterns[i];
+                    first[N + i] = 0xdead_0000 | i as u32;
+                    first[2 * N + i] = patterns[i];
+                }
+                let bytes = (WORDS * 4) as u64;
+                let upload = buffer(&device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut at = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(first.as_ptr(), at.cast::<u32>(), WORDS);
+                upload.Unmap(0, None);
+                let given = buffer(&device, (N * 4) as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                given.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(patterns.as_ptr(), at.cast::<u32>(), N);
+                given.Unmap(0, None);
+                let words = buffer(&device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                let results = buffer(&device, (2 * N * 4) as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let words_back = buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let results_back = buffer(&device, (2 * N * 4) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                device.CreateUnorderedAccessView(
+                    &words,
+                    None::<&ID3D12Resource>,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: WORDS as u32, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_NONE },
+                        },
+                    }),
+                    heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+                let (allocator, list) = gpu.list();
+                list.Reset(&allocator, None).unwrap();
+                list.CopyResource(&words, &upload);
+                list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                list.SetComputeRootUnorderedAccessView(1, results.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, given.GetGPUVirtualAddress());
+                list.Dispatch((THREADS / 64) as u32, 1, 1);
+                list.ResourceBarrier(&[
+                    transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                list.CopyResource(&words_back, &words);
+                list.CopyResource(&results_back, &results);
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                let read = |r: &ID3D12Resource, n: usize| -> Vec<u32> {
+                    let mut data = std::ptr::null_mut();
+                    r.Map(0, None, Some(&mut data)).unwrap();
+                    let v = std::slice::from_raw_parts(data.cast::<u32>(), n).to_vec();
+                    r.Unmap(0, None);
+                    v
+                };
+                let memory = read(&words_back, WORDS);
+                let seen = read(&results_back, 2 * N);
+                println!("  declared {declared}:");
+                let tests: [(&str, Box<dyn Fn(usize) -> (u32, u32)>); 4] = [
+                    ("a load of a word the processor put there", Box::new(|i| (patterns[i], seen[i]))),
+                    ("a store of a word, as the memory holds it afterwards", Box::new(|i| (patterns[i], memory[N + i]))),
+                    ("a load, bit 14 and a store, as the memory holds it afterwards", Box::new(|i| (patterns[i] | 0x4000, memory[2 * N + i]))),
+                    ("the thread's own load after its store", Box::new(|i| (patterns[i], seen[N + i]))),
+                ];
+                for (name, pair) in &tests {
+                    let wrong: Vec<(u32, u32)> = (0..N).map(|i| pair(i)).filter(|(want, got)| want != got).collect();
+                    if wrong.is_empty() {
+                        println!("    {name}: all {N} words as they were");
+                        continue;
+                    }
+                    let mut kinds: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+                    for (want, _) in &wrong {
+                        *kinds.entry(kind(*want)).or_default() += 1;
+                    }
+                    let of: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} of them {k} as a float")).collect();
+                    println!("    {name}: {} of {N} words CHANGED ({})", wrong.len(), of.join(", "));
+                    for (want, got) in wrong.iter().take(12) {
+                        println!("      {want:#010x} ({}) came as {got:#010x}", kind(*want));
+                    }
+                }
+                if atomics {
+                    let count = memory[SHARED];
+                    let bits: Vec<String> = (0..4).map(|k| format!("{:#010x}", memory[SHARED + 1 + k])).collect();
+                    let taken = memory[SHARED + 8];
+                    let mut places = vec![0u32; THREADS];
+                    let mut stray = 0;
+                    for slot in 0..THREADS {
+                        let w = memory[SHARED + 16 + slot];
+                        if w & 0x8000_0000 != 0 && ((w & 0x7fff_ffff) as usize) < THREADS {
+                            places[(w & 0x7fff_ffff) as usize] += 1;
+                        } else {
+                            stray += 1;
+                        }
+                    }
+                    let lost = places.iter().filter(|n| **n == 0).count();
+                    let twice = places.iter().filter(|n| **n > 1).count();
+                    println!(
+                        "    atomics by {THREADS} threads: a count by InterlockedAdd {count} ({}); four words by InterlockedOr {} (each should be 0xffffffff); \
+                         places taken from a count {taken}, threads with no place in the list {lost}, with more than one {twice}, places left empty {stray}; \
+                         the greatest index by InterlockedMax {} (should be {})",
+                        if count as usize == THREADS { "as it should be" } else { "WRONG" },
+                        bits.join(" "),
+                        memory[SHARED + 9],
+                        THREADS - 1
+                    );
+                }
+            }
+            return;
+        }
+
+        // A group's shared memory across group barriers, as the replacement of the cascade shadow
+        // program uses it (`shared.hlsl`, as DXIL in ORDERTEST_DXIL): 256 groups of 256 threads,
+        // each thread stores what it read of its console wave's two words.
+        if std::env::args().nth(1).as_deref() == Some("shared") {
+            const GROUPS: usize = 256;
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of shared.dxil");
+            let code = std::fs::read(std::path::Path::new(&folder).join("shared.dxil")).expect("shared.dxil");
+            let params = [D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .expect("the pipeline of shared.dxil");
+            let bytes = (GROUPS * 256 * 4) as u64;
+            let mut wrong_runs = 0;
+            for run in 0..8 {
+                let results = buffer(&device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let back = buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let (allocator, list) = gpu.list();
+                list.Reset(&allocator, None).unwrap();
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(0, results.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS as u32, 1, 1);
+                list.ResourceBarrier(&[transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(&back, &results);
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let words = std::slice::from_raw_parts(data.cast::<u32>(), GROUPS * 256).to_vec();
+                back.Unmap(0, None);
+                // What each thread should have read: its wave's word of the first round is set
+                // where the group's bit of the wave is; of the second where the group's bit of
+                // the wave plus four is and the setting thread is live.
+                let live = |gi: u32| (gi.wrapping_mul(2_654_435_761) >> 28) != 0;
+                let (mut wrong0, mut wrong1, mut first) = (0, 0, None);
+                for g in 0..GROUPS as u32 {
+                    for gi in 0..256u32 {
+                        let wave = gi >> 6;
+                        let want0 = (g >> wave) & 1 != 0;
+                        let setter = wave * 64 + ((g * 11 + wave * 5 + 1) & 63);
+                        let want1 = (g >> (wave + 4)) & 1 != 0 && live(setter);
+                        let got = words[(g * 256 + gi) as usize];
+                        if (got & 1 != 0) != want0 {
+                            wrong0 += 1;
+                            first.get_or_insert((g, gi, got));
+                        }
+                        if (got & 2 != 0) != want1 {
+                            wrong1 += 1;
+                            first.get_or_insert((g, gi, got));
+                        }
+                    }
+                }
+                if wrong0 + wrong1 != 0 {
+                    wrong_runs += 1;
+                    println!("  run {run}: {wrong0} threads read the first round's word WRONG, {wrong1} the second's; the first: {first:?}");
+                }
+            }
+            println!(
+                "a group's shared words across group barriers, {GROUPS} groups of 256 threads, eight runs: {}",
+                if wrong_runs == 0 { "every thread read what its console wave's setter stored".to_owned() } else { format!("{wrong_runs} runs with wrong reads") }
+            );
+            return;
+        }
+
+        // How the host waves of a group count themselves in the layer's lane-pair form
+        // (`meet.hlsl`, as meet<threads>.dxil and meet<threads>-pin.dxil in ORDERTEST_DXIL): each
+        // wave of a group must come away with another multiple of 64.
+        if std::env::args().nth(1).as_deref() == Some("meet") {
+            const GROUPS: usize = 2048;
+            const RUNS: usize = 8;
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of meet<threads>.dxil");
+            for name in ["meet64", "meet128", "meet256", "meet64-pin", "meet128-pin", "meet256-pin"] {
+                let Ok(code) = std::fs::read(std::path::Path::new(&folder).join(format!("{name}.dxil"))) else {
+                    println!("{name}.dxil: not in the folder");
+                    continue;
+                };
+                let threads: usize = name.trim_start_matches("meet").trim_end_matches("-pin").parse().unwrap();
+                let params = [D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }];
+                let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: params.as_ptr(), ..Default::default() };
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+                let blob = blob.unwrap();
+                let root: ID3D12RootSignature =
+                    device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+                let pso: windows::core::Result<ID3D12PipelineState> = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                });
+                let pso = match pso {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("{name}: the host refuses the pipeline ({e})");
+                        continue;
+                    }
+                };
+                let bytes = (GROUPS * threads * 4) as u64;
+                let waves = threads / 32;
+                let (mut bad_groups, mut groups) = (0usize, 0usize);
+                let mut kinds: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+                let mut example = None;
+                for _ in 0..RUNS {
+                    let results = buffer(&device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    let back = buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                    let (allocator, list) = gpu.list();
+                    list.Reset(&allocator, None).unwrap();
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootUnorderedAccessView(0, results.GetGPUVirtualAddress());
+                    list.Dispatch(GROUPS as u32, 1, 1);
+                    list.ResourceBarrier(&[transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyResource(&back, &results);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                    let mut data = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    let words = std::slice::from_raw_parts(data.cast::<u32>(), GROUPS * threads).to_vec();
+                    back.Unmap(0, None);
+                    for g in 0..GROUPS {
+                        groups += 1;
+                        let of = &words[g * threads..(g + 1) * threads];
+                        // The threads of each number taken, and the numbers a full count would give.
+                        let mut by_base: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+                        for w in of {
+                            *by_base.entry(w & 0xffff).or_default() += 1;
+                        }
+                        let right = by_base.len() == waves && by_base.iter().enumerate().all(|(k, (base, n))| *base == k as u32 * 64 && *n == 32);
+                        if !right {
+                            bad_groups += 1;
+                            let shape: Vec<String> = by_base.iter().map(|(b, n)| format!("{b}:{n}")).collect();
+                            *kinds.entry(shape.join(" ")).or_default() += 1;
+                            example.get_or_insert_with(|| {
+                                let lanes: std::collections::BTreeSet<u32> = of.iter().map(|w| w >> 24).collect();
+                                format!("group {g}: numbers taken and their threads {}; lane counts read {lanes:?}", shape.join(" "))
+                            });
+                        }
+                    }
+                }
+                if bad_groups == 0 {
+                    println!("{name}: {threads} threads a group, {waves} waves: in all {groups} groups every wave took its own multiple of 64");
+                } else {
+                    println!("{name}: {threads} threads a group, {waves} waves: {bad_groups} of {groups} groups WRONG ({:.1}%); {}", bad_groups as f64 * 100.0 / groups as f64, example.unwrap());
+                    let mut most: Vec<(&String, &usize)> = kinds.iter().collect();
+                    most.sort_by(|a, b| b.1.cmp(a.1));
+                    for (shape, n) in most.iter().take(6) {
+                        println!("    {n} groups: number:threads {shape}");
                     }
                 }
             }
