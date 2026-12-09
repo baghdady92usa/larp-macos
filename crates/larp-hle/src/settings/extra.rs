@@ -38,6 +38,13 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 /// as `LARP_RT_MISS` has it, traced, or every ray a miss.
 const RAYS: &[(&str, &str)] = &[("auto", "menu.choice.auto"), ("traced", "look.mac.rays.traced"), ("miss", "look.mac.rays.miss")];
 
+/// The two paths of Apple's D3DMetal to the card, as its switch `D3DM_MTL4` has them (1 and 0):
+/// Metal 4, which is its own choice and so the default, and Metal 3. (D3DMetal 4.0 beta 3,
+/// `D3DMDevice::MTL4OptionEnabled`: Metal 4 from macOS 27 on, unless the user's global default
+/// `D3DM_MTL4` says no or, going before that, the variable does, read with `atoi`; on an
+/// older macOS its Metal 3 path is the only one and the row changes nothing.)
+const METALS: &[(&str, &str)] = &[("4", "Metal 4"), ("3", "Metal 3")];
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -199,6 +206,9 @@ pub(super) const STARTS: &[Start] = &[
     // Host ray tracing is D3DMetal's to give, when the process starts: `tools/macos/larp.sh`
     // reads the row from the menu's file before it starts Wine.
     Start { key: "mac_ray_tracing", store: Store::Menu, values: OFF_ON, first: Some("D3DM_SUPPORT_DXR") },
+    // So is the path D3DMetal drives the card by, Metal 4 or Metal 3: `larp.sh` reads this row
+    // too and gives D3DMetal its `D3DM_MTL4` (docs/macos.md, 4.24).
+    Start { key: "mac_metal", store: Store::Menu, values: METALS, first: Some("D3DM_MTL4") },
     Start {
         key: "mac_ambient",
         store: Store::Menu,
@@ -244,6 +254,33 @@ pub fn rays_asked(value: &str) -> Option<bool> {
         "traced" => Some(false),
         _ => None,
     }
+}
+
+/// What C's `atoi` makes of `text`, which is how D3DMetal reads its switches: blanks, a sign,
+/// then digits up to the first character that is none; 0 where there is no digit.
+fn atoi(text: &str) -> i64 {
+    let text = text.trim_start();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let n = digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0i64, |n, d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
+    if negative { -n } else { n }
+}
+
+/// The path of D3DMetal's that `D3DM_MTL4` with the value `asked` names, as the row `mac_metal`
+/// calls it: Metal 3 for anything `atoi` makes 0 of, else Metal 4. `None` where the variable
+/// is not set: D3DMetal then chooses by itself (Metal 4 where the Mac has it).
+fn metal_asked(asked: Option<&str>) -> Option<&'static str> {
+    asked.map(|v| if atoi(v) == 0 { "Metal 3" } else { "Metal 4" })
+}
+
+/// The path this run asked D3DMetal for ([`metal_asked`]), if it asked.
+pub fn metal_now() -> Option<&'static str> {
+    metal_asked(std::env::var("D3DM_MTL4").ok().as_deref())
 }
 
 /// A value's name as shown.
@@ -696,8 +733,37 @@ mod tests {
         assert!(!shown("mac_rays_probes", false, || true));
         assert!(shown("mac_ray_tracing", true, || false));
         assert!(shown("mac_ambient", true, || false));
+        assert!(!shown("mac_metal", false, || true));
+        assert!(shown("mac_metal", true, || false));
         assert!(!shown("mac_rays_probes", true, || false));
         assert!(shown("mac_rays_probes", true, || true));
+    }
+
+    /// The row for D3DMetal's path keeps what `tools/macos/larp.sh` reads (3 for Metal 3, nothing
+    /// for the default, Metal 4), names D3DMetal's own switch as what goes first, and has its
+    /// texts; and what a run asked for is read as D3DMetal reads it.
+    #[test]
+    fn the_metal_row_keeps_three_or_nothing_and_a_run_is_read_as_d3dmetal_reads_it() {
+        let row = STARTS.iter().find(|s| s.key == "mac_metal").expect("the row");
+        assert_eq!(row.store, Store::Menu);
+        assert_eq!(row.first, Some("D3DM_MTL4"));
+        assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["4", "3"]);
+        assert_eq!(default_of(row), 0, "Metal 4, D3DMetal's own choice, is kept as no line at all");
+        for text in ["label", "about"] {
+            let message = format!("look.start.mac_metal.{text}");
+            assert!(larp_core::i18n::lookup(&message).is_some(), "{message} has no text");
+        }
+        assert!(larp_core::i18n::lookup("look.section.mac_gpu").is_some());
+        assert_eq!(metal_asked(None), None);
+        assert_eq!(metal_asked(Some("0")), Some("Metal 3"));
+        assert_eq!(metal_asked(Some(" 0")), Some("Metal 3"));
+        assert_eq!(metal_asked(Some("")), Some("Metal 3"));
+        assert_eq!(metal_asked(Some("off")), Some("Metal 3"));
+        assert_eq!(metal_asked(Some("1")), Some("Metal 4"));
+        assert_eq!(metal_asked(Some("+1")), Some("Metal 4"));
+        assert_eq!(metal_asked(Some("-1")), Some("Metal 4"));
+        assert_eq!(metal_asked(Some("4")), Some("Metal 4"));
+        assert_eq!((atoi("12abc"), atoi("  -7"), atoi("x9"), atoi("")), (12, -7, 0, 0));
     }
 
     /// Each family of rays the layer switches has its row, with a name and

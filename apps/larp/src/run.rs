@@ -416,6 +416,8 @@ mod named_by_launcher_tests {
         assert!(named_by_launcher(Some("D3DM_SUPPORT_DXR"), "D3DM_SUPPORT_DXR"));
         assert!(!named_by_launcher(Some("D3DM_SUPPORT_DXR"), "LARP_RT_MISS"));
         assert!(named_by_launcher(Some("D3DM_SUPPORT_DXR LARP_RT_MISS"), "LARP_RT_MISS"));
+        assert!(named_by_launcher(Some("D3DM_SUPPORT_DXR LARP_RT_MISS D3DM_MTL4"), "D3DM_MTL4"));
+        assert!(!named_by_launcher(Some("D3DM_SUPPORT_DXR LARP_RT_MISS"), "D3DM_MTL4"));
         assert!(named_by_launcher(Some(" LARP_RT_MISS  "), "LARP_RT_MISS"));
         // A name is a whole word.
         assert!(!named_by_launcher(Some("LARP_RT_MISSING"), "LARP_RT_MISS"));
@@ -1108,10 +1110,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     // default, is the menu's to change, not fixed by the user
     // (`tools/macos/larp.sh` names those variables).
     let by_launcher = std::env::var("LARP_SET_BY_LAUNCHER").ok();
-    for var in ["D3DM_SUPPORT_DXR", "LARP_RT_MISS"] {
+    for var in ["D3DM_SUPPORT_DXR", "LARP_RT_MISS", "D3DM_MTL4"] {
         if named_by_launcher(by_launcher.as_deref(), var) {
             larp_hle::settings::set_by_menu(var);
         }
+    }
+    // Which path D3DMetal was asked for, where it was asked (the menu's row
+    // `mac_metal` through the launcher, or the variable itself): for the log.
+    if larp_core::host::on_macos()
+        && let Some(path) = larp_hle::settings::metal_now()
+    {
+        let by = if named_by_launcher(by_launcher.as_deref(), "D3DM_MTL4") { "the menu's row" } else { "the environment" };
+        println!("settings       D3DMetal is asked for its {path} path (D3DM_MTL4, from {by})");
     }
     // Its rows that change at once are also kept: as kept, from the start.
     if larp_core::host::on_macos() {
