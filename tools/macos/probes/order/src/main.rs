@@ -38,6 +38,13 @@
 //!       atomic add on a word of the group's memory by every thread, each wave taking what
 //!       its lane 0 found (`meet.hlsl`, for groups of 64, 128 and 256 threads, with and
 //!       without the wave size pinned to 32)
+//!   wine .../order.exe waveops
+//!       the wave operations a lane-pair program is made of (all and any true, ballots, reads
+//!       at a lane and of the first, least and greatest of floats), each against an answer
+//!       worked out here: at the top level, under a branch the wave takes, in a loop, under a
+//!       branch only some lanes take (lane 0 not among them), with +/-infinity standing for
+//!       masked lanes and with a NaN in a lane (`waveops.hlsl`, compiled with -Gis: without
+//!       it dxc itself folds `x == x`)
 //!
 //!   wine .../order.exe bias
 //!       a sampler's level bias (MipLODBias), which a title sets below zero while an upscaler
@@ -672,6 +679,146 @@ fn main() {
                     for (shape, n) in most.iter().take(6) {
                         println!("    {n} groups: number:threads {shape}");
                     }
+                }
+            }
+            return;
+        }
+
+        // The wave operations the lane-pair form of a tiled shadow program is made of, each with
+        // an answer worked out here (`waveops.hlsl`, as DXIL in ORDERTEST_DXIL).
+        if std::env::args().nth(1).as_deref() == Some("waveops") {
+            const GROUPS: usize = 512;
+            const WORDS: usize = 36;
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of waveops.dxil");
+            let code = std::fs::read(std::path::Path::new(&folder).join("waveops.dxil")).expect("waveops.dxil");
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .expect("the pipeline of waveops.dxil");
+            let bytes = (GROUPS * 64 * WORDS * 4) as u64;
+            let results = buffer(&device, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (allocator, list) = gpu.list();
+            list.Reset(&allocator, None).unwrap();
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let constants = [0x7fc0_0000u32, 0, 1, 0];
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, results.GetGPUVirtualAddress());
+            list.Dispatch(GROUPS as u32, 1, 1);
+            list.ResourceBarrier(&[transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyResource(&back, &results);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let words = std::slice::from_raw_parts(data.cast::<u32>(), GROUPS * 64 * WORDS).to_vec();
+            back.Unmap(0, None);
+            let names = [
+                "the lane", "all true of what is true of every lane", "all true of what one lane is not", "any true of what one lane is",
+                "any true of what no lane is", "a ballot", "a read at the ballot's first lane", "a read at the next lane", "a read of the first lane",
+                "the least of floats", "the greatest of floats", "all true under a branch the wave takes", "all and any true in a loop",
+                "all true and a count under a branch half the lanes take", "all true and a count after it", "all and any true of a comparison with a NaN",
+                "the least of the lanes a mask keeps (+infinity in the others)", "the greatest of them (-infinity in the others)",
+                "the least where the mask keeps none", "the greatest where it keeps none", "the least where it keeps one lane", "the greatest where it keeps one lane",
+                "the least of two halves, one all +infinity", "the greatest of two halves, one all -infinity",
+                "the least where one lane holds a NaN", "the greatest where one lane holds a NaN",
+                "the least where the first lane holds a NaN", "the greatest where the first lane holds a NaN",
+                "under a branch a third of the lanes take: a read of the first lane", "the ballot there", "the count there", "the least there",
+                "the greatest there", "all and any true there", "all equal there", "a read at a ballot's first lane there",
+            ];
+            let mut wrong = [0usize; WORDS];
+            let mut first: [Option<String>; WORDS] = std::array::from_fn(|_| None);
+            for g in 0..GROUPS as u32 {
+                let k = (g * 5 + 3) & 31;
+                for gi in 0..64u32 {
+                    let at = ((g * 64 + gi) as usize) * WORDS;
+                    let got = &words[at..at + WORDS];
+                    let lane = got[0];
+                    let ballot = (0..32u32).filter(|l| (l + g) % 3 == 0).fold(0u32, |m, l| m | 1 << l);
+                    let value = |l: u32| l * 7 + g * 1000;
+                    let greatest = (0..32u32).filter(|l| *l != k && *l != (k + 1) & 31).max().unwrap() as f32 + 0.25;
+                    let v = |l: u32| l as f32 * 1.5 + (g & 15) as f32 * 0.125 - 7.0;
+                    let kept = || (0..32u32).filter(|l| l & 3 != g & 3);
+                    let least = kept().map(v).fold(f32::INFINITY, f32::min);
+                    let most = kept().map(v).fold(f32::NEG_INFINITY, f32::max);
+                    let taker = lane % 3 == g % 3;
+                    let takers = || (0..32u32).filter(|l| l % 3 == g % 3);
+                    let want: [u32; WORDS] = [
+                        lane,
+                        1,
+                        0,
+                        1,
+                        0,
+                        ballot,
+                        value(ballot.trailing_zeros().min(31)),
+                        value((lane + 1) & 31),
+                        value(0),
+                        (-3.5f32).to_bits(),
+                        greatest.to_bits(),
+                        if g & 1 != 0 { 0 } else { 3 },
+                        0x70,
+                        1 | 16 << 8,
+                        1 | 32 << 8,
+                        2,
+                        least.to_bits(),
+                        most.to_bits(),
+                        f32::INFINITY.to_bits(),
+                        f32::NEG_INFINITY.to_bits(),
+                        v(k).to_bits(),
+                        v(k).to_bits(),
+                        least.to_bits(),
+                        most.to_bits(),
+                        (0..32u32).filter(|l| *l != k).map(v).fold(f32::INFINITY, f32::min).to_bits(),
+                        (0..32u32).filter(|l| *l != k).map(v).fold(f32::NEG_INFINITY, f32::max).to_bits(),
+                        (1..32u32).map(v).fold(f32::INFINITY, f32::min).to_bits(),
+                        (1..32u32).map(v).fold(f32::NEG_INFINITY, f32::max).to_bits(),
+                        if taker { value(takers().next().unwrap()) } else { 0xdead },
+                        if taker { takers().fold(0u32, |m, l| m | 1 << l) } else { 0xdead },
+                        if taker { takers().count() as u32 } else { 0xdead },
+                        if taker { takers().map(v).fold(f32::INFINITY, f32::min).to_bits() } else { 0xdead },
+                        if taker { takers().map(v).fold(f32::NEG_INFINITY, f32::max).to_bits() } else { 0xdead },
+                        if taker { 1 | if k % 3 == g % 3 { 2 } else { 0 } } else { 0xdead },
+                        if taker { 0 } else { 0xdead },
+                        if taker { value(takers().find(|l| *l > (g & 7)).unwrap_or(31)) } else { 0xdead },
+                    ];
+                    for n in 0..WORDS {
+                        if got[n] != want[n] {
+                            wrong[n] += 1;
+                            first[n].get_or_insert_with(|| format!("group {g} thread {gi} (lane {lane}): {:#x}, not {:#x}", got[n], want[n]));
+                        }
+                    }
+                }
+            }
+            let threads = GROUPS * 64;
+            let lanes: std::collections::BTreeSet<u32> = (0..threads).map(|t| words[t * WORDS]).collect();
+            println!("wave operations in {GROUPS} groups of two waves ({threads} threads; lanes read {}..={}):", lanes.first().unwrap(), lanes.last().unwrap());
+            for n in 1..WORDS {
+                match &first[n] {
+                    None => println!("  {}: right in every thread", names[n]),
+                    Some(example) => println!("  {}: WRONG in {} threads; the first: {example}", names[n], wrong[n]),
                 }
             }
             return;
