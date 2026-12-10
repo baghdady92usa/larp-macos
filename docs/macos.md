@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,331 passed, 0 failed, 53 ignored (2026-12-10, on upstream 0d7bfe4b; one of upstream's new tests expects a depth format to have no buffer support on any host, which D3DMetal says it has: the test takes the host's word here); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,433 passed, 0 failed, 53 ignored (2026-12-10, on upstream 7d8c67e1; one of upstream's tests expects a depth format to have no buffer support on any host, which D3DMetal says it has: the test takes the host's word here; another, `a_kept_blob_past_the_link_limit_is_copied`, needs NTFS's limit of 1024 links to a file, which the Mac's APFS under Wine does not have: there it ends once the link past the limit is made); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
