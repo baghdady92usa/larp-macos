@@ -1105,6 +1105,32 @@ pub fn prepare() -> Result<String, String> {
     ))
 }
 
+/// Whether the DLSS feature may find the exposure itself (its auto
+/// exposure), as the title's context asks and as it must with no exposure
+/// texture. Off by default on a Mac host: there NGX is D3DMetal's MetalFX,
+/// whose auto exposure turns whole frames black in episodes. Without it
+/// the exposure is 1, which fits a title whose colour is already
+/// pre-exposed (`DLSS.Pre.Exposure`). `LARP_DLSS_AUTO_EXPOSURE=1` gives it
+/// back on a Mac, `0` takes it away elsewhere. Read once.
+fn auto_exposure_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_auto_exposure(std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref());
+        let on = asked.unwrap_or_else(|| !larp_core::host::on_macos());
+        if !on {
+            tracing::info!(?asked, "DLSS: auto exposure off (LARP_DLSS_AUTO_EXPOSURE, off by default on a Mac host): the feature takes an exposure of 1");
+        }
+        on
+    })
+}
+
+/// What `LARP_DLSS_AUTO_EXPOSURE` asks: nothing when unset or blank, off
+/// for `0` or `off`, on for any other value.
+fn parse_auto_exposure(value: Option<&str>) -> Option<bool> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty())?;
+    Some(value != "0" && !value.eq_ignore_ascii_case("off"))
+}
+
 /// `LARP_DLSS_JITTER=negate`, as [`larp_core::switch::word`] reads it.
 fn parse_negate_jitter(value: Option<&str>) -> bool {
     let value = value.map(std::ffi::OsStr::new);
@@ -1733,8 +1759,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut made_here = false;
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-            // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            // With no exposure texture the feature finds the exposure,
+            // unless auto exposure is off (on a Mac host by default): it
+            // then takes 1.
+            let auto_exposure = auto_exposure_allowed() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
@@ -1858,7 +1886,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, level_bias_for, parse_negate_jitter, parse_preset};
+    use super::{History, level_bias_for, parse_auto_exposure, parse_negate_jitter, parse_preset};
 
     #[test]
     fn the_level_bias_for_a_render_size_is_the_log_of_its_part_of_the_output() {
@@ -1947,6 +1975,18 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn auto_exposure_switch() {
+        assert_eq!(parse_auto_exposure(None), None);
+        assert_eq!(parse_auto_exposure(Some("")), None);
+        assert_eq!(parse_auto_exposure(Some(" \r\n")), None);
+        assert_eq!(parse_auto_exposure(Some("0")), Some(false));
+        assert_eq!(parse_auto_exposure(Some(" off\r")), Some(false));
+        assert_eq!(parse_auto_exposure(Some("OFF")), Some(false));
+        assert_eq!(parse_auto_exposure(Some("1")), Some(true));
+        assert_eq!(parse_auto_exposure(Some("on")), Some(true));
     }
 }
 
