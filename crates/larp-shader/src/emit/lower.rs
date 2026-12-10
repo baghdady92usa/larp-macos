@@ -8883,7 +8883,8 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // D3DMetal can return zero dimensions for a texture UAV queried with an undef mip.
+        let mip = if image.is_some() && (!uav || super::host_counts_as_metal()) {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
