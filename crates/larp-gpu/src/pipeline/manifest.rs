@@ -51,11 +51,14 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: [&str; 39] = [
     // What the title is asked to put on its streets, by getters of its own
-    // (`larp_hle::population`): no pipeline's description follows from it.
+    // (`larp_hle::population`), and whether ray tracing structures' updates
+    // ask for a size (`crate::rt`): no pipeline's description follows from
+    // either.
     "LARP_CROWD_DENSITY",
     "LARP_TRAFFIC_DENSITY",
+    "LARP_RT_UPDATE_SIZES",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

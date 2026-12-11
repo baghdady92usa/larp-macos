@@ -913,7 +913,8 @@ struct Structure {
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
     compacted: Option<(Arc<PostBuild>, u32)>,
-    /// An updated structure: where the card writes its newest update's compacted size.
+    /// An updated structure: where the card writes its newest update's compacted size (`None`
+    /// where that update asked for none, [`size_asked`]).
     updated: Option<(Arc<PostBuild>, u32)>,
 }
 
@@ -3321,6 +3322,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
+    // (read here, not under the map's lock: its first reading says a line)
+    let no_update_size = update_sizes_skipped();
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
@@ -3486,8 +3489,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
-            // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            // Its compacted size's qword: none for an update whose size nothing reads
+            // ([`size_asked`]), which then has no post-build description either.
+            let pending = m.get(&job.dest).is_some_and(|s| s.compacted.is_some());
+            let sized = compactable && size_asked(no_update_size, updating, pending, !job.posts.is_empty());
+            if compactable && !sized {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                let dest = job.dest;
+                SAID.call_once(|| {
+                    tracing::info!(
+                        at = format_args!("{dest:#x}"),
+                        "host ray tracing: an update asks the card for no compacted size (the first, said once)"
+                    );
+                });
+            }
+            let slot = post.as_ref().filter(|_| sized).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3661,6 +3677,65 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// Whether an in-place update whose compacted size nothing reads asks the card for none
+/// ([`size_asked`]): on a Mac host, read once. `LARP_RT_UPDATE_SIZES=1` has every update ask
+/// there too, `0` has none ask on any host.
+///
+/// An in-place update carries its build's flags ([`update_compatible`]), so each one of a
+/// structure built with `ALLOW_COMPACTION` has the card write a compacted size, at every
+/// update of the structure's life, though nothing reads one once the title has compacted the
+/// structure. vodka (github.com/skuza-oss/vodka, GPL-3.0-or-later) asks for none at any
+/// update, for hangs of its host's driver on updated and compacted bottom levels. Under
+/// D3DMetal the sizes cost frames: at a car park at midday (some 7,000 draws, 3840x2160 from
+/// 1920x1088, the card full) the title ran at 19.6 to 19.8 frames a second with them and at
+/// 20.1 to 20.9 without (three starts each way, 2026-12-11), the picture the same and no
+/// error of the card's in either. Other hosts were not measured and keep the asks.
+fn update_sizes_skipped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let skipped = match larp_core::switch::word("LARP_RT_UPDATE_SIZES", &["0", "1"]) {
+            Some("0") => true,
+            Some(_) => false,
+            None => larp_core::host::on_macos(),
+        };
+        if skipped {
+            tracing::info!(
+                "host ray tracing: an update of a structure with no compaction to come asks for no compacted size \
+                 (LARP_RT_UPDATE_SIZES=1 has every update ask)"
+            );
+        }
+        skipped
+    })
+}
+
+/// Whether a build or update with `ALLOW_COMPACTION` has the card write the structure's
+/// compacted size (a qword of the call's [`PostBuild`], and the call's post-build
+/// description). Always, but where they are `skipped` ([`update_sizes_skipped`]) for an in-place update
+/// (`updating`) whose size nothing reads:
+///
+/// - the title asks for none at the call (`asked`: one it asks is answered from that qword,
+///   [`give_sizes`]; only its full builds were seen to ask), and
+/// - no compaction of the structure is `pending`. One is while the structure stands on a full
+///   build whose size the record holds ([`Structure::compacted`]): a compaction copy is sized
+///   by the newest size written ([`Structure::compacted_size`]), and an update can leave
+///   another than the build's (D3DMetal's Metal 3 path: 84,224 bytes by the build, 100,608
+///   after an update, [`fits`]), so an update before the copy keeps its ask. A compacted copy
+///   holds no such size, and its updates are the ones that go without. (The record takes a
+///   compacted structure not to be compacted again, [`Structure::compactable`]; a compacting
+///   copy of one after such an update is made as a clone, as it is of one never updated, and
+///   counted as a size not read back.)
+///
+/// vodka leaves the ask out of every update, by taking `ALLOW_COMPACTION` out of the update's
+/// flags. Here the flags stay the build's, as D3D12 asks of an update and
+/// [`update_compatible`] checks, and only the description is left out, which D3D12 lets any
+/// build do. And updates before the compaction keep theirs, because the copy's destination is
+/// made of the size read, on a host where every structure has a buffer of its own
+/// ([`own_buffers`]) that buffer itself: without the update's size, a structure its update
+/// left larger would be compacted into a buffer of its build's size.
+fn size_asked(skipped: bool, updating: bool, pending: bool, asked: bool) -> bool {
+    !(skipped && updating) || pending || asked
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
@@ -5804,6 +5879,36 @@ mod placed_tests {
         // An address the title handed out no range at takes no structure either way.
         assert!(!super::fits(256, 0, false));
         assert!(!super::fits(256, 0, true));
+    }
+}
+
+#[cfg(test)]
+mod size_asked_tests {
+    use super::size_asked;
+
+    #[test]
+    fn only_an_update_whose_size_nothing_reads_goes_without_it_and_only_where_asked() {
+        // Where they are not skipped every build and update asks, as before.
+        for updating in [false, true] {
+            for pending in [false, true] {
+                for asked in [false, true] {
+                    assert!(size_asked(false, updating, pending, asked));
+                }
+            }
+        }
+        // Where they are, a full build asks whatever stood there: the title reads its size and
+        // compacts to it.
+        for pending in [false, true] {
+            for asked in [false, true] {
+                assert!(size_asked(true, false, pending, asked));
+            }
+        }
+        // An update before the compaction asks: the copy is sized by the newest size written.
+        assert!(size_asked(true, true, true, false));
+        // An update the title asks the size of asks: its answer is that qword.
+        assert!(size_asked(true, true, false, true));
+        // An update of a compacted copy, which nothing reads the size of, does not.
+        assert!(!size_asked(true, true, false, false));
     }
 }
 

@@ -422,6 +422,14 @@ On D3DMetal the translator now passes mip 0 when it queries a texture UAV to rec
 
 The earlier workaround bypassed the atlas test and rendered tiles that the test could correctly reject. That workaround also cleared the dark squares in roof, grass and deck captures on an M4 Max. The roof averaged 14.47 FPS with the bypass and 14.62 FPS without it in one minute per build. Those measurements were made before the UAV fix.
 
+### 4.28 Updates of compacted structures ask for no size
+
+A structure the title builds with `ALLOW_COMPACTION` is updated in place with its build's flags, and the layer asked the card for the compacted size at every such update, as at the build: one post-build qword a structure, every frame, for hundreds of bottom levels. Once the title has compacted a structure nothing reads that size again (the record takes a compacted structure not to be compacted a second time). vodka (github.com/skuza-oss/vodka), a Windows fork of the layer, leaves the ask out of every update, for hangs of its NVIDIA driver; read against it on 2026-12-11, ours was found asking still.
+
+Here the ask is left out of the updates whose size nothing reads (`rt.rs`, `size_asked`): in-place updates of a structure that stands as a compacted copy, where the title asks none itself at that call. Updates before the compaction keep theirs, because a compaction copy is sized by the newest size written and D3DMetal's Metal 3 path leaves another size after an update (4.24); the flags stay the build's, as D3D12 wants of an update, and only the post-build description is left out.
+
+Measured at a car park at midday with host ray tracing (`session-tools/vk.sh`, 6.2: some 7,000 draws, 3840x2160 from 1920x1088, 2x generated frames, the card full): 19.8, 19.6 and 19.8 of the title's frames a second with the asks, 20.9, 20.1 and 20.6 without, the picture the same, no error of the card's in any of twelve ray-traced starts of that afternoon. So it is the rule on a Mac host; `LARP_RT_UPDATE_SIZES=1` has every update ask again, and other hosts, not measured, keep the asks unless it is `0`. Whether fewer of these writes also means fewer of the card's faults (7.1) is not known: no start of that series had one either way.
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -529,6 +537,22 @@ More of the same day, at the same shot and setting (14.5), after the Mac was put
 - The libraries under the layer, one by one. This Wine is built with `-g -O2`, the layer with thin LTO, and the launcher sets `WINEDEBUG=-all`, `WINEMSYNC=1` and `ROSETTA_ADVERTISE_AVX=1`: nothing there is an unoptimised build. D3DMetal, the shader converter inside it (`libmetalirconverter.dylib`, in the framework's `Resources`) and the layer are all x86_64 and run under Rosetta. D3DMetal 4.0 beta 3 is the newest build a search finds. It holds a table of 54 games' executables with switches of their own (`ApplicationOverrides`; `D3DM_EXE_OVERRIDE` names one): an unknown program gets a default in which compute is not forced serial (it is for eight of the games), so there is nothing to gain by taking another game's name. What does differ is its other path to the GPU: 4.24.
 
 **By night** (2026-12-08, upstream 9b3d8db9; the shot the title starts the game on, a car park before a row of shops, left alone; 3840x2160, generated frames 4x, every ray traced, a signed loader). The title's frames fall from 17 a second at dusk (1920x1088; 20 to 21 at 1280x720) to between 8 and 11 once night has fallen, two and a half to three minutes in, at either render size, and the card is then 77 to 86% busy where it was full at dusk. It is not the rays: with every family of rays missing the shot had 9.4 a second, with every one traced 7.9 to 10.6 (4.23). Nor is it the card's work as the profile of 6.3 counts it: half a minute of it at dusk and half a minute by night, in one run, gave 42 and 47 ms of compute a frame, 3.9 and 5.9 ms of buffer copies and the render passes as before (the programs that resolve the traced light 5.9 and 8.2 ms, in 70 and 97 pipelines): a tenth more work where the frame takes twice as long. Under the profile the draws went from 6,300 to 12,500 a frame, in 250 to 270 commits. So by night the frame waits for something that is not the card: the title's threads under Rosetta, or the layer's work on them, with more lights and more of their passes to record. Which of the two was not found.
+
+**What a Windows fork's speed work was worth here (2026-12-11).** vodka (github.com/skuza-oss/vodka, v0.5.5) is a fork of the layer for NVIDIA cards with some 140 commits of CPU, copy and ray-tracing work. Read against this branch area by area, most of what counts is upstream's already or is a vendor's; what was missing and could be tried was ported behind switches and measured one start each at a fixed place: the 24/7's car park at noon with the clock stopped, the play camera held, 60 s of frame lines (some 7,000 draws, 3840x2160 from 1920x1088, 2x generated frames, the card 100% busy in every start). Two starts of the branch as it was gave 22.8 and 22.9 of the title's frames a second without host ray tracing, three gave 19.8, 19.6 and 19.8 with it.
+
+| change | without host ray tracing | with |
+|---|---|---|
+| none | 22.8, 22.9 | 19.8, 19.6, 19.8 |
+| crowd and traffic at 50% (`LARP_CROWD_DENSITY`, `LARP_TRAFFIC_DENSITY`: 6,300 draws) | 23.6 | 19.9 |
+| crowd and traffic at 0% (5,800 draws) | 24.2 | 21.2 |
+| updates of compacted structures ask for no size (4.28) | | 20.9, 20.1, 20.6 |
+| the two together, none of either / half | | 21.7 / 20.9 |
+| the title's unchanged render targets and vertex and index buffers not set again, mesh dispatches without a query of the interface | 22.5, 22.8 (off: 22.7) | |
+| small writes bridged over gaps of 2,048 bytes and 1 MiB a flush, for 512 and 512 KiB | 22.9, 23.0 | 19.5 |
+| top levels asked for fast traces | | 19.8 |
+| upstream's `LARP_COPY_MEMO=1` | 23.0 | |
+
+The wider gaps take the fed heap's copies from 2,735 a frame to 532 (30 MB either way) and the rate does not move: the card's time is not in the number of those copies. A sixth trial, a large write taken into the copy queued before it, broke the title on a read of its own within a minute and was dropped. Six places looked at in one start that day (the car park, and five in the city) all had the card full, at 21 to 27 frames a second, so nothing that only spares the processor shows; vodka's translation of list calls on other threads (upstream's #3863) was not ported for that reason. Taken into the branch: the two density variables and 4.28. Not taken: the rest of the table.
 
 ### 6.3 Where the GPU's time goes
 
