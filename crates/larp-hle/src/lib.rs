@@ -55,6 +55,7 @@ mod host;
 pub mod mousehook;
 pub mod screenfx;
 pub mod modules;
+pub mod population;
 pub mod inputnames;
 mod registry;
 pub mod playtime;

@@ -1373,6 +1373,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The getters of the crowd's and the traffic's density, scaled on
+    /// their way back (`apps/larp` `hooks.rs` `population`).
+    pub population: Option<Population>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2151,6 +2154,38 @@ const HOOKS: &[Hooks] = &[Hooks {
             director_override_at: 0xE9,
         },
     }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+1F00978h] (title+0x6DD_5880).
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+6CEB93Ch] (title+0x6DD_5884).
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+5368A0Ch] (title+0xA4A_7D14).
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+5551678h] (title+0xA4A_7D20).
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
 
 /// Byte offsets of fields inside the title's view-state object.
@@ -2229,6 +2264,41 @@ pub struct FirstPerson {
     pub view_state_layout: ViewStateLayout,
 }
 
+/// The title's getters of its population densities: each returns a float
+/// in `xmm0`, which the hook multiplies by a scale
+/// (`larp_hle::population`, `apps/larp` `hooks.rs` `population`). The
+/// first three are the crowd's and are scaled together, the last two the
+/// traffic's.
+///
+/// From vodka (github.com/skuza-oss/vodka, GPL-3.0-or-later, 225e47f): the
+/// five functions and what each one's float stands for are its finding.
+/// What is said of their code below was read in this build's executable
+/// (the first 32 bytes of each, and the first function whole).
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The part of the pedestrian pool the title wants filled (0.0 to 1.0,
+    /// by vodka's reading): a caller (title+0x40670) multiplies a count by
+    /// it and takes the whole part. Not a leaf: it allocates a frame,
+    /// saves `xmm7` there (the two instructions the detour displaces) and
+    /// calls on. It reads nothing above its return address, and no branch
+    /// of it comes back into the displaced bytes.
+    pub ped_desired_scale: Function,
+    /// The density of pedestrians on the streets: two instructions and a
+    /// return, the float at title+0x6DD5880 (1.0 in the image) times the
+    /// one at +0x6DD5870. The detour displaces the load.
+    pub ped_density: Function,
+    /// The density of pedestrians at scenario points: the same shape, the
+    /// float at title+0x6DD5884 (1.0 in the image) times the one at
+    /// +0x6DD5878.
+    pub ped_scenario_density: Function,
+    /// The density of vehicles on the roads: begins with the load of the
+    /// float at title+0xA4A7D14, which multiplies follow.
+    pub vehicle_density: Function,
+    /// The density of parked vehicles: begins with the load of the float
+    /// at title+0xA4A7D20, which multiplies and a minimum follow.
+    pub vehicle_parked_density: Function,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2296,5 +2366,41 @@ mod tests {
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
         }
+    }
+
+    /// Each population getter's displaced bytes are what a detour takes (5
+    /// to 19 bytes, every RIP-relative displacement inside them), and the
+    /// four that begin with a float's load displace exactly that load,
+    /// `vmovss xmm0, [rip+disp32]`, with its displacement named.
+    #[test]
+    fn population_entries_meet_detour_invariants() {
+        for h in HOOKS {
+            let Some(p) = h.population else { continue };
+            let getters = [
+                p.ped_desired_scale,
+                p.ped_density,
+                p.ped_scenario_density,
+                p.vehicle_density,
+                p.vehicle_parked_density,
+            ];
+            for f in getters {
+                assert!((5..=19).contains(&f.entry.len()), "title+{:#x}", f.rva);
+                assert!(f.rip_relative.iter().all(|&at| at + 4 <= f.entry.len()), "title+{:#x}", f.rva);
+            }
+            assert!(p.ped_desired_scale.rip_relative.is_empty());
+            for f in &getters[1..] {
+                assert_eq!(f.entry.len(), 8, "title+{:#x}", f.rva);
+                assert_eq!(f.entry[..4], [0xC5, 0xFA, 0x10, 0x05], "title+{:#x}", f.rva);
+                assert_eq!(f.rip_relative, &[4], "title+{:#x}", f.rva);
+            }
+        }
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.population)
+            .expect("the build's entry");
+        assert_eq!(p.ped_desired_scale.rva, 0x4_0580);
+        assert_eq!(p.ped_density.rva, 0x4ED_4F00);
+        assert_eq!(p.ped_scenario_density.rva, 0xE_9F40);
+        assert_eq!(p.vehicle_density.rva, 0x513_F300);
+        assert_eq!(p.vehicle_parked_density.rva, 0x4F5_66A0);
     }
 }
