@@ -148,6 +148,7 @@ static LIVE: Mutex<set::Live> = Mutex::new(set::Live {
     keep: None,
     mix: None,
     floor: None,
+    open: None,
 });
 
 pub(crate) fn live() -> set::Live {
@@ -263,6 +264,22 @@ pub(crate) fn follow() -> Option<[f32; 3]> {
     live().follow.unwrap_or_else(|| *SET.get_or_init(|| set::follow(var("LARP_AMBIENT_SKY").as_deref())))
 }
 
+/// The open sky's light (`LARP_AMBIENT_OPEN`, `set::open`): gain, the
+/// shares of the picture that look out into the open between which it
+/// comes in, how far off the open is, and the seconds after which it is
+/// gone. `None` where it is off, and where the light does not follow the
+/// sky at all.
+/// shortcut: whether the picture looks out into the open stands in for how
+/// much sky the title's traced probes would see from each place.
+pub(crate) fn open() -> Option<[f32; 5]> {
+    static SET: OnceLock<Option<[f32; 5]>> = OnceLock::new();
+    follow()?;
+    live().open.unwrap_or_else(|| *SET.get_or_init(|| set::open(var("LARP_AMBIENT_OPEN").as_deref())))
+}
+
+/// When the open sky was last measured ([`measure_open`]), for its steps.
+static OPEN_LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
 /// How much less of the light reaches creases and corners, worked out from
 /// the depth image alone (`LARP_AMBIENT_SHADE=s,r,n,t`).
 /// shortcut: stands in for the occlusion the title's traced probes carry.
@@ -322,10 +339,13 @@ pub(crate) struct Passes {
     /// mean (`set::mean_source`).
     light: ID3D12PipelineState,
     mean: ID3D12PipelineState,
+    /// The pass that measures the open sky (`set::open_source`).
+    open: ID3D12PipelineState,
     /// The sky's mean: three floats, written at the present and read by the
-    /// light's passes of the lists submitted after it. A buffer has no
-    /// layout, and each use is in a list of its own submission or behind a
-    /// wait of the layer's.
+    /// light's passes of the lists submitted after it; and behind them
+    /// (`set::open_source`) the measure of open sky, written before a light's
+    /// pass in its list. A buffer has no layout, and each use is in a list
+    /// of its own submission or behind a wait of the layer's.
     pub(crate) kept: ID3D12Resource,
     pub(crate) views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -374,6 +394,7 @@ fn make(host: &Host) -> windows::core::Result<Passes> {
     };
     let light = crate::host::compile(&set::source(), s!("main"), s!("cs_5_1"))?;
     let mean = crate::host::compile(&set::mean_source(), s!("main"), s!("cs_5_1"))?;
+    let open = crate::host::compile(&set::open_source(), s!("main"), s!("cs_5_1"))?;
     // SAFETY: the descriptions point at live parameters, ranges and code
     // through each call; the blob's bytes are used before it is dropped;
     // plain creations and queries.
@@ -390,7 +411,7 @@ fn make(host: &Host) -> windows::core::Result<Passes> {
                 ..Default::default()
             })
         };
-        let (light, mean) = (pipeline(&light)?, pipeline(&mean)?);
+        let (light, mean, open) = (pipeline(&light)?, pipeline(&mean)?, pipeline(&open)?);
         let mut kept: Option<ID3D12Resource> = None;
         device.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -422,6 +443,7 @@ fn make(host: &Host) -> windows::core::Result<Passes> {
             root,
             light,
             mean,
+            open,
             kept,
             cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
             gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
@@ -476,6 +498,23 @@ pub(crate) fn group(p: &Passes) -> Group {
     Group { cpu: [cpu(0), cpu(1), cpu(2)], table: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: p.gpu + u64::from(slot * p.step) } }
 }
 
+/// A raw view of the buffer that holds the sky's mean, for a shader to write.
+fn kept_written() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: 0,
+                NumElements: (KEPT_BYTES / 4) as u32,
+                StructureByteStride: 0,
+                CounterOffsetInBytes: 0,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+            },
+        },
+    }
+}
+
 /// A raw view of the buffer that holds the sky's mean, for a shader to read.
 fn kept_read() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -514,6 +553,7 @@ pub(crate) fn mean(host: &Host, list: &HostList) {
         held: 0.0,
         floor: 0.0,
         size: [d.Width as u32, d.Height],
+        open: 0.0,
     });
     let views = group(p);
     let (there, back) = crate::barriers::bracket(&sky, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -526,24 +566,7 @@ pub(crate) fn mean(host: &Host, list: &HostList) {
     // signature and pipeline, live as long as the process; constants of
     // the root signature's count.
     unsafe {
-        host.device.CreateUnorderedAccessView(
-            &p.kept,
-            None::<&ID3D12Resource>,
-            Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: (KEPT_BYTES / 4) as u32,
-                        StructureByteStride: 0,
-                        CounterOffsetInBytes: 0,
-                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                    },
-                },
-            }),
-            views.cpu[0],
-        );
+        host.device.CreateUnorderedAccessView(&p.kept, None::<&ID3D12Resource>, Some(&kept_written()), views.cpu[0]);
         crate::shows::wrote(views.cpu[0], Some(&p.kept), "as the ambient light's view of the sky's mean");
         // The dome's first slice, in the format its program draws it in.
         host.device.CreateShaderResourceView(
@@ -581,6 +604,67 @@ pub(crate) fn mean(host: &Host, list: &HostList) {
     if !MEAN_KEPT.swap(true, Relaxed) {
         tracing::info!("ambient light follows the sky dome: its mean is kept at each present");
     }
+}
+
+/// Measures the open sky in `depth` (the scene's, of `size`, read as
+/// `format`, in the layout the title's program just read it in), in `list`,
+/// ahead of a light's pass there: `set::open_source`. Nothing where the
+/// open sky's light is off. Leaves the list with a view heap, compute root
+/// signature and pipeline of its own, and a wait behind its dispatch.
+pub(crate) fn measure_open(host: &Host, list: &HostList, p: &Passes, depth: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2]) {
+    let Some(open) = open().filter(|_| MEAN_KEPT.load(Relaxed)) else { return };
+    let now = std::time::Instant::now();
+    let since = OPEN_LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map(|last| now.duration_since(last));
+    // (A first pass, or one after a pause, counts as a frame of 33 ms.)
+    let seconds = since.map(|d| d.as_secs_f32()).filter(|s| *s <= 1.0).unwrap_or(0.033);
+    let constants = set::open_constants(size, shade()[2], open, seconds);
+    let views = group(p);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "ambient light (ours): the open sky measured".to_owned());
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap no list in flight reads; the
+    // depth, kept by the list (the caller's), and our buffer, heap, root
+    // signature and pipeline, live as long as the process; constants of
+    // the root signature's count.
+    unsafe {
+        host.device.CreateUnorderedAccessView(&p.kept, None::<&ID3D12Resource>, Some(&kept_written()), views.cpu[0]);
+        crate::shows::wrote(views.cpu[0], Some(&p.kept), "as the ambient light's view of the sky's mean");
+        host.device.CreateShaderResourceView(
+            depth,
+            Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            }),
+            views.cpu[1],
+        );
+        crate::shows::wrote(views.cpu[1], Some(depth), "as the ambient light's view of the scene's depth");
+        host.device.CreateShaderResourceView(&p.kept, Some(&kept_read()), views.cpu[2]);
+        crate::shows::wrote(views.cpu[2], Some(&p.kept), "as the ambient light's view of the sky's mean");
+        l.SetDescriptorHeaps(&[Some(p.views.clone())]);
+        l.SetComputeRootSignature(&p.root);
+        l.SetPipelineState(&p.open);
+        l.SetComputeRoot32BitConstants(0, set::CONSTANTS as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, views.table);
+        l.Dispatch(1, 1, 1);
+    }
+    // The light's pass reads what this one wrote.
+    crate::barriers::between_unordered(list);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let [gain, least, full, far, fall] = open;
+        tracing::info!(
+            gain,
+            least,
+            full,
+            far,
+            fall,
+            "ambient light: the open sky's light is added in the measure the picture looks out into the open (LARP_AMBIENT_OPEN)"
+        );
+    });
 }
 
 /// Replaces what `light` holds by the ambient light, in `list`, after the
@@ -676,8 +760,8 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         held,
         floor: 0.0,
         size: [d.Width as u32, d.Height],
+        open: open().map_or(0.0, |o| o[0]),
     });
-    let views = group(p);
     list.keep(&light.texture);
     if let Some((depth, _)) = depth {
         list.keep(depth);
@@ -694,6 +778,10 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     // The title's program wrote the image through unordered access just
     // before; ours reads and writes it the same way.
     crate::barriers::between_unordered(list);
+    if let (Some((depth, format)), true) = (depth, held <= 0.0) {
+        measure_open(host, list, p, depth, format, [d.Width as u32, d.Height]);
+    }
+    let views = group(p);
     let l = &list.list;
     // SAFETY: an open list; slots of our heap no list in flight reads; the
     // image and the depth, kept by the list, and our buffer, heap, root

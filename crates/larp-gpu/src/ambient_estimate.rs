@@ -253,6 +253,7 @@ fn pass(size: [u32; 2], no_depth: bool, follow: f32, dt: f32, held: f32) -> [u32
         mix: mix(),
         sky,
         floor,
+        open: ambient::open().filter(|_| ambient::mean_kept()).map_or(0.0, |o| o[0]),
     })
 }
 
@@ -411,7 +412,6 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         .and_then(|t| Some((t, ambient::depth_read(t, (d.Width, d.Height))?)));
     let lights = held <= 0.0;
     let constants = pass([d.Width as u32, d.Height], depth.is_none(), 0.0, 0.0, held);
-    let views = ambient::group(heap);
     list.keep(&light.texture);
     if let Some((depth, _)) = depth {
         list.keep(depth);
@@ -428,6 +428,10 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     // The title's program wrote the image through unordered access just
     // before; ours reads and writes it the same way.
     crate::barriers::between_unordered(list);
+    if let (Some((depth, format)), true) = (depth, lights) {
+        ambient::measure_open(host, list, heap, depth, format, [d.Width as u32, d.Height]);
+    }
+    let views = ambient::group(heap);
     let l = &list.list;
     // SAFETY: an open list; slots of the passes' heap no list in flight
     // reads; the image and the depth, kept by the list; our pipelines.

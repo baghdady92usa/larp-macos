@@ -145,7 +145,7 @@ cbuffer Set : register(b0) {
     uint height; uint no_depth; float dt; float held;
     float mean_part; float turn; float least_part; float most_part;
     float sky_gain; float sky_least; float sky_power; float floor_r;
-    float floor_g; float floor_b; uint spare0; uint spare1;
+    float floor_g; float floor_b; float open_gain; uint spare1;
 };
 // Cells, a float4 each: the light they send out (then, at CELLS, the slow
 // mean), from CELLS + 1 on where they are, and at FLOOR_AT the least light
@@ -183,6 +183,24 @@ uint pack(float3 c) {
 }
 #endif
 
+#ifdef SKY
+// What `crate::ambient` keeps of the sky: the dome's mean, and behind it
+// (12) the measure of open sky.
+ByteAddressBuffer sky_mean : register(t1);
+// The open sky's own light, in the measure the picture shows sky
+// (`crate::ambient_set::open`): what is not on screen is not all rooms.
+float3 open_sky() {
+    if (open_gain <= 0.0) return float3(0.0, 0.0, 0.0);
+    float3 dome = asfloat(sky_mean.Load3(0));
+    dome = float3(dome.r > 0.0 ? dome.r : 0.0, dome.g > 0.0 ? dome.g : 0.0, dome.b > 0.0 ? dome.b : 0.0);
+    float m = luma(dome);
+    float under = asfloat(sky_mean.Load(12));
+    under = under > 0.0 ? (under < 1.0 ? under : 1.0) : 0.0;
+    float3 hue = lerp(float3(1.0, 1.0, 1.0), dome / max(m, 1e-6), 0.5);
+    return hue * (open_gain * under * m);
+}
+#endif
+
 #ifdef KEEP
 Texture2D<float4> radiance : register(t0);
 [numthreads(8, 4, 1)]
@@ -204,7 +222,6 @@ void main(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef MEAN
-ByteAddressBuffer sky_mean : register(t1);
 [numthreads(1, 1, 1)]
 void main(uint3 at : SV_DispatchThreadID) {
     float3 sum = 0.0;
@@ -341,8 +358,9 @@ void main(uint3 at : SV_DispatchThreadID) {
         lit = clamp(lit, least_part * all, most_part * all);
         found = lerp(lit, around.rgb, mean_part) * level * open;
     }
-    // No less than the floor, shaded as the estimate is.
-    found = max(found, cell(FLOOR_AT).rgb * open);
+    // No less than the floor, shaded as the estimate is; and the open
+    // sky's light on top, which no surface on screen sends out.
+    found = max(found, cell(FLOOR_AT).rgb * open) + open_sky() * open;
     light[at.xy] = pack(found);
 }
 #endif
@@ -357,7 +375,7 @@ void main(uint3 at : SV_DispatchThreadID) {
     uint2 q = min((uint2)(((float2)at.xy + 0.5) / float2(width, height) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(point_part(at0).w, point_part(at0 + 1).w, point_part(at0 + 2).w);
-    float cap = max(luma(lerp(seen_there, cell(CELLS).rgb, mean_part)) * level, luma(cell(FLOOR_AT).rgb)) * held;
+    float cap = (max(luma(lerp(seen_there, cell(CELLS).rgb, mean_part)) * level, luma(cell(FLOOR_AT).rgb)) + luma(open_sky())) * held;
     float3 there = unpack(light[at.xy]);
     float has = luma(there);
     if (has > cap) light[at.xy] = pack(there * (cap / has));
@@ -378,8 +396,9 @@ pub(crate) const HOLD: &str = "HOLD";
 pub(crate) fn part(pass: &str) -> String {
     let helpers = match pass {
         PLACE | GATHER => "#define SEES\n",
-        RAISE => "#define SEES\n#define PACKS\n",
-        HOLD => "#define PACKS\n",
+        RAISE => "#define SEES\n#define PACKS\n#define SKY\n",
+        HOLD => "#define PACKS\n#define SKY\n",
+        MEAN => "#define SKY\n",
         _ => "",
     };
     format!("#define {pass}\n{helpers}{SOURCE}")
@@ -410,6 +429,9 @@ pub(crate) struct Pass {
     /// least level and power of its sky part; its light without one.
     pub(crate) sky: [f32; 3],
     pub(crate) floor: [f32; 3],
+    /// The gain of the open sky's light (`crate::ambient_set::open`); 0
+    /// for none.
+    pub(crate) open: f32,
 }
 
 /// Dwords of the passes' constant buffer.
@@ -428,6 +450,7 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
     out[12..16].copy_from_slice(&p.mix.map(f32::to_bits));
     out[16..19].copy_from_slice(&p.sky.map(f32::to_bits));
     out[19..22].copy_from_slice(&p.floor.map(f32::to_bits));
+    out[22] = p.open.to_bits();
     out
 }
 
@@ -483,6 +506,7 @@ mod tests {
             mix: MIX,
             sky: [0.108, 0.05, 0.4],
             floor: [0.1, 0.2, 0.3],
+            open: 3.0,
         };
         let c = constants(&p);
         let f = |i: usize| f32::from_bits(c[i]);
@@ -498,6 +522,7 @@ mod tests {
         assert_eq!(declared[..8], ["level", "strength", "radius", "near_z", "tan_y", "follow", "jump", "width"]);
         assert_eq!(declared[8..12], ["height", "no_depth", "dt", "held"]);
         assert_eq!(declared[16..22], ["sky_gain", "sky_least", "sky_power", "floor_r", "floor_g", "floor_b"]);
+        assert_eq!((f(22), declared[22]), (3.0, "open_gain"));
     }
 
     /// Every pass has its own `main`, and none uses what Wine's compiler
@@ -508,7 +533,11 @@ mod tests {
             let source = part(pass);
             assert!(source.starts_with(&format!("#define {pass}\n")), "{pass}");
             assert!(SOURCE.contains(&format!("#ifdef {pass}\n")), "{pass}");
+            // The passes that light read the sky's kept floats; `luma`, which
+            // the sky's helper uses, is declared before it.
+            assert_eq!(source.contains("#define SKY\n"), [MEAN, RAISE, HOLD].contains(&pass), "{pass}");
         }
+        assert!(SOURCE.find("float luma(").unwrap_or(usize::MAX) < SOURCE.find("#ifdef SKY\n").unwrap_or(0));
         for refused in ["RootSignature", "GetDimensions", "isnan", "isinf", "RWStructuredBuffer", "[]"] {
             assert!(!SOURCE.contains(refused), "{refused}");
         }

@@ -77,6 +77,54 @@ pub(crate) fn follow(value: Option<&str>) -> Option<[f32; 3]> {
     Some(follow)
 }
 
+/// `LARP_AMBIENT_OPEN`: the light of the open sky, which the light above
+/// lacks: `gain` times the sky's mean, added in the measure the picture
+/// looks out into the open ([`open_source`]): none while `least` of the
+/// picture or less is sky or lies further off than `far` metres, all of it
+/// from `full` on, and gone `fall` seconds after the open was last seen.
+/// `off` or a gain of 0 leaves it out; `gain,least,full,far,fall` sets
+/// them, values left out keep their defaults.
+///
+/// Why: the levels of [`follow`] were chosen in rooms. Under the open sky
+/// by day the same level left whatever the sun does not reach near black (a
+/// figure against the light was a silhouette): a level of 12 to 24 looked
+/// right there (2026-12-11, a car park at midday, the sky's mean about 6),
+/// where the light above gives 0.8.
+pub(crate) fn open(value: Option<&str>) -> Option<[f32; 5]> {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("off")) {
+        return None;
+    }
+    let mut open = OPEN;
+    overlay(&mut open, value);
+    open_sane(open)
+}
+
+/// What [`open`] is when unset: gain; the shares of the picture that look
+/// out into the open between which the light comes in; how far off counts
+/// as the open, in metres; and the seconds after which it is gone.
+pub(crate) const OPEN: [f32; 5] = [3.0, 0.02, 0.08, 40.0, 150.0];
+
+/// `open` as the passes can take it: a gain above 0, shares in order, a
+/// distance and a time above nothing.
+pub(crate) fn open_sane(open: [f32; 5]) -> Option<[f32; 5]> {
+    let [gain, least, full, far, fall] = open;
+    if !(gain > 0.0 && open.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let least = least.clamp(0.0, 0.99);
+    Some([gain, least, full.clamp(least + 0.01, 1.0), far.max(1.0), fall.max(1.0)])
+}
+
+/// How the measure of the open moves at a pass that counts for `seconds`:
+/// the share of the way up it goes (a second to settle: walking out of a
+/// door) and the most it comes down (from all to none in `fall` seconds: a
+/// look at a wall or at the ground, or an arcade walked along, do not take
+/// the sky's light away).
+pub(crate) fn open_steps(seconds: f32, fall: f32) -> [f32; 2] {
+    let seconds = seconds.clamp(0.001, 1.0);
+    [1.0 - (-seconds).exp(), seconds / fall.max(1.0)]
+}
+
 /// Replaces the first values of `to` by those of the comma list `value`
 /// that read as numbers, each in its place.
 fn overlay(to: &mut [f32], value: Option<&str>) {
@@ -172,7 +220,7 @@ cbuffer Floor : register(b0) {
     float level; float tint_r; float tint_g; float tint_b;
     float strength; float radius; float near_z; float tan_y;
     float gain; float least; float held; float floor_part;
-    float power; uint width; uint height; uint spare;
+    float power; uint width; uint height; float open_gain;
 };
 ";
 
@@ -201,6 +249,43 @@ void main(uint3 at : SV_DispatchThreadID) {
             sum += float3(there.r < 8.0 ? there.r : 8.0, there.g < 8.0 ? there.g : 8.0, there.b < 8.0 ? there.b : 8.0);
         }
     kept.Store3(0, asuint(sum / (N * N)));
+}
+"
+    )
+}
+
+/// The pass that measures the open: one thread looks at 24x12 points of the
+/// scene's depth (`width` x `height`), counts those nothing was drawn at
+/// or that lie further off than `tint_b` metres, and moves a measure
+/// between 0 (a room) and 1 (out of doors) kept behind the sky's mean (at
+/// byte 12 of its buffer; the mean's three floats are at 0): up by a share
+/// of the way, down by a step at most ([`open_steps`]). Its constants, in
+/// the buffer's names: `tint_r` and `tint_g` the shares of the picture
+/// between which it goes from 0 to 1, `tint_b` the distance, `gain` the
+/// share of the way up, `least` the step down, `near_z`.
+pub(crate) fn open_source() -> String {
+    format!(
+        "{BUFFER}{}",
+        r"
+Texture2D<float> depth : register(t0);
+RWByteAddressBuffer kept : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    const int NX = 24, NY = 12;
+    float sky = 0.0;
+    for (int y = 0; y < NY; y++)
+        for (int x = 0; x < NX; x++) {
+            float d = depth.Load(int3((x * 2 + 1) * width / (NX * 2), (y * 2 + 1) * height / (NY * 2), 0));
+            // Reversed depth: nothing drawn (the sky), or far off.
+            if (near_z / max(d, 1e-7) > tint_b) sky += 1.0;
+        }
+    float share = sky / (NX * NY);
+    float want = saturate((share - tint_r) / max(tint_g - tint_r, 1e-3));
+    float was = asfloat(kept.Load(12));
+    // (By comparisons: what is no number counts as 0.)
+    was = was > 0.0 ? (was < 1.0 ? was : 1.0) : 0.0;
+    float now = want > was ? was + (want - was) * gain : max(want, was - least);
+    kept.Store(12, asuint(now));
 }
 "
     )
@@ -235,7 +320,11 @@ float3 from_around() {
     // sky has none worth following.
     const float3 NIGHT = float3(0.6, 0.75, 1.0);
     float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), mean / max(m, 1e-6), 0.5), saturate(m / 0.05));
-    return hue * (gain * pow(max(m, 0.0), power) + least);
+    // Under the open sky its own light as well, which the level above,
+    // chosen in rooms, lacks: in the measure the picture shows sky.
+    float under = asfloat(kept.Load(12));
+    under = under > 0.0 ? (under < 1.0 ? under : 1.0) : 0.0;
+    return hue * (gain * pow(max(m, 0.0), power) + least + open_gain * under * m);
 }
 RWTexture2D<uint> light : register(u0);
 Texture2D<float> depth : register(t0);
@@ -326,6 +415,8 @@ pub(crate) struct Pass {
     pub(crate) floor: f32,
     /// The image's size (the sky dome's, for the pass that keeps its mean).
     pub(crate) size: [u32; 2],
+    /// The gain of the open sky's light ([`open`]); 0 for none.
+    pub(crate) open: f32,
 }
 
 /// The passes' root constants, in the order their constant buffer declares
@@ -341,7 +432,26 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
         *to = f.to_bits();
     }
     out[13..15].copy_from_slice(&p.size);
+    out[15] = p.open.to_bits();
     out
+}
+
+/// The constants of the pass that measures the open ([`open_source`]), for
+/// a depth image of `size` with the near plane at `near`: the shares and
+/// the distance of `open`, and the steps of a pass that counts for
+/// `seconds`.
+pub(crate) fn open_constants(size: [u32; 2], near: f32, [_, least, full, far, fall]: [f32; 5], seconds: f32) -> [u32; CONSTANTS] {
+    let [up, down] = open_steps(seconds, fall);
+    constants(&Pass {
+        level: 0.0,
+        tint: [least, full, far],
+        shade: [0.0, 0.0, near, 0.0],
+        follow: [up, down, 1.0],
+        held: 0.0,
+        floor: 0.0,
+        size,
+        open: 0.0,
+    })
 }
 
 /// What the text of `LARP_AMBIENT_FILE` sets in a running game, over what the
@@ -359,6 +469,7 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
 /// mode constant | estimate   which stand-in (`crate::ambient_estimate`)
 /// mix <mean part> <turn> <least> <most>   the estimate's (`LARP_AMBIENT_MIX`)
 /// floor <share>              the estimate's (`LARP_AMBIENT_FLOOR`)
+/// open off | open <gain> <least> <full> [<far> <fall>]   the open sky's light (`LARP_AMBIENT_OPEN`)
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Live {
@@ -373,6 +484,8 @@ pub(crate) struct Live {
     pub(crate) follow: Option<Option<[f32; 3]>>,
     pub(crate) shade: Option<[f32; 4]>,
     pub(crate) keep: Option<f32>,
+    /// `Some(None)`: `open off`.
+    pub(crate) open: Option<Option<[f32; 5]>>,
 }
 
 pub(crate) fn live(text: &str) -> Live {
@@ -391,7 +504,8 @@ pub(crate) fn live(text: &str) -> Live {
             }
             continue;
         }
-        if numbers.len() != rest.len() && !(key.eq_ignore_ascii_case("sky") && rest.len() == 1) {
+        let switch = key.eq_ignore_ascii_case("sky") || key.eq_ignore_ascii_case("open");
+        if numbers.len() != rest.len() && !(switch && rest.len() == 1) {
             continue;
         }
         match (key.to_ascii_lowercase().as_str(), &numbers[..]) {
@@ -407,6 +521,9 @@ pub(crate) fn live(text: &str) -> Live {
                 live.mix = Some([mean.min(1.0), turn, least, most.max(least)]);
             }
             ("floor", &[share]) if share >= 0.0 => live.floor = Some(share),
+            ("open", []) if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("off")) => live.open = Some(None),
+            ("open", &[gain, least, full]) => live.open = Some(open_sane([gain, least, full, OPEN[3], OPEN[4]])),
+            ("open", &[gain, least, full, far, fall]) => live.open = Some(open_sane([gain, least, full, far, fall])),
             _ => {}
         }
     }
@@ -536,18 +653,66 @@ mod tests {
             held: 0.5,
             floor: 0.25,
             size: [1920, 1080],
+            open: 3.0,
         };
         let c = constants(&p);
         let floats: Vec<f32> = c[..13].iter().map(|&w| f32::from_bits(w)).collect();
         assert_eq!(floats, [0.6, 1.0, 0.98, 0.94, 1.0, 0.6, 0.1, 0.45, 0.36, 0.05, 0.5, 0.25, 0.4]);
-        assert_eq!(c[13..], [1920, 1080, 0]);
-        for source in [source(), mean_source()] {
+        assert_eq!(c[13..], [1920, 1080, 3.0f32.to_bits()]);
+        for source in [source(), mean_source(), open_source()] {
             let declared = declared(&source);
             assert_eq!(declared.len(), CONSTANTS);
             assert_eq!(declared[0], "level");
             assert_eq!(declared[10], "held");
-            assert_eq!(declared[12..], ["power", "width", "height", "spare"]);
+            assert_eq!(declared[12..], ["power", "width", "height", "open_gain"]);
         }
+    }
+
+    /// The open sky's light: on with its defaults, off by a word or a gain
+    /// of nothing, its shares kept in order; and the measure's steps are
+    /// the same a second whatever the frame rate.
+    #[test]
+    fn the_open_skys_light_and_the_steps_of_its_measure() {
+        assert_eq!(open(None), Some(OPEN));
+        assert_eq!(open(Some("")), Some(OPEN));
+        assert_eq!(open(Some(" Off ")), None);
+        assert_eq!(open(Some("0")), None);
+        assert_eq!(open(Some("-1")), None);
+        assert_eq!(open(Some("nan")), None);
+        assert_eq!(open(Some("2")), Some([2.0, OPEN[1], OPEN[2], OPEN[3], OPEN[4]]));
+        assert_eq!(open(Some("2,0.1,0.4,30,20")), Some([2.0, 0.1, 0.4, 30.0, 20.0]));
+        // The share from which all of it comes lies above the one where it
+        // begins; a distance and a time are something.
+        assert_eq!(open(Some("2,0.5,0.2")), Some([2.0, 0.5, 0.51, OPEN[3], OPEN[4]]));
+        assert_eq!(open_sane([1.0, -1.0, 7.0, 0.0, -3.0]), Some([1.0, 0.0, 1.0, 1.0, 1.0]));
+        assert_eq!(open_sane([1.0, 0.1, 0.2, f32::INFINITY, 5.0]), None);
+
+        let [up, down] = open_steps(0.05, 20.0);
+        let [up2, down2] = open_steps(0.1, 20.0);
+        assert!((1.0 - (1.0 - up) * (1.0 - up) - up2).abs() < 1e-6);
+        assert!((down * 2.0 - down2).abs() < 1e-7);
+        // All of it is gone `fall` seconds after the open was last seen,
+        // and most of it is there two seconds after the first.
+        assert!((open_steps(1.0, 90.0)[1] * 90.0 - 1.0).abs() < 1e-6);
+        assert!(1.0 - (1.0 - open_steps(1.0, 90.0)[0]).powi(2) > 0.8);
+        // A pause counts as a second at most, nothing as a millisecond.
+        assert_eq!(open_steps(30.0, 90.0), open_steps(1.0, 90.0));
+        assert_eq!(open_steps(0.0, 90.0), open_steps(0.001, 90.0));
+
+        let c = open_constants([1920, 1088], 0.1, [3.0, 0.03, 0.12, 60.0, 20.0], 0.05);
+        let f = |i: usize| f32::from_bits(c[i]);
+        // In the buffer's names: `tint_r`, `tint_g` the shares, `tint_b`
+        // the distance, `near_z`, `gain` the way up and `least` the step down.
+        assert_eq!([f(1), f(2), f(3), f(6), f(8), f(9)], [0.03, 0.12, 60.0, 0.1, up, down]);
+        assert_eq!(c[13..], [1920, 1088, 0]);
+        let source = open_source();
+        for read in ["tint_r", "tint_g", "tint_b", "near_z", "gain", "least", "width", "height"] {
+            assert!(source.split_once("void main").is_some_and(|(_, main)| main.contains(read)), "{read}");
+        }
+        // The measure is kept where the light's pass reads it, behind the
+        // mean's three floats.
+        assert!(source.contains("kept.Store(12,") && super::source().contains("kept.Load(12)"));
+        assert!(mean_source().contains("kept.Store3(0,"));
     }
 
     /// The names a shader source's constant buffer declares, in order.
@@ -566,7 +731,7 @@ mod tests {
     /// such method; sizes are constants), resource arrays.
     #[test]
     fn the_sources_keep_to_what_wine_compiles() {
-        for source in [source(), mean_source()] {
+        for source in [source(), mean_source(), open_source()] {
             for refused in ["RootSignature", "GetDimensions", "NonUniformResourceIndex", "[]"] {
                 assert!(!source.contains(refused), "{refused}");
             }
@@ -605,7 +770,11 @@ mod tests {
         assert_eq!(live("mode constant").estimate, Some(false));
         assert_eq!(live("mode other"), Live::default());
         assert_eq!(live("SKY Off"), Live { follow: Some(None), ..Live::default() });
-        for unread in ["level", "level x", "level -1", "level 1 2", "sky 1 2", "sky on", "tint 1 2", "reflect inf", "bright 3"] {
+        assert_eq!(live("open off"), Live { open: Some(None), ..Live::default() });
+        assert_eq!(live("open 0 0.1 0.2"), Live { open: Some(None), ..Live::default() });
+        assert_eq!(live("Open 2 0.1 0.3"), Live { open: Some(Some([2.0, 0.1, 0.3, OPEN[3], OPEN[4]])), ..Live::default() });
+        assert_eq!(live("open 2 0.1 0.3 40 30"), Live { open: Some(Some([2.0, 0.1, 0.3, 40.0, 30.0])), ..Live::default() });
+        for unread in ["level", "level x", "level -1", "level 1 2", "sky 1 2", "sky on", "tint 1 2", "reflect inf", "bright 3", "open", "open 2", "open on", "open 1 2 3 4"] {
             assert_eq!(live(unread), Live::default(), "{unread}");
         }
     }
