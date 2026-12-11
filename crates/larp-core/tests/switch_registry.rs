@@ -100,6 +100,36 @@ fn read_names(dirs: &[PathBuf], skip: &Path) -> BTreeSet<String> {
     found
 }
 
+/// The names in the code of every `.sh` in `dir` (the Mac launcher's scripts): a name outside a
+/// `#` comment, as [`names`] finds them. A `#` begins a comment at a line's start or after
+/// white space (`$#` and `${#x}` are code).
+fn launcher_names(dir: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "sh")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            let code: String = text
+                .lines()
+                .map(|line| {
+                    let bytes = line.as_bytes();
+                    let cut = (0..bytes.len())
+                        .find(|&i| bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+                        .unwrap_or(bytes.len());
+                    &line[..cut]
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            found.extend(names(&code));
+        }
+    }
+    found
+}
+
 /// This file, which is not scanned.
 fn this_file() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -118,7 +148,10 @@ fn every_documented_switch_is_mentioned_in_the_code() {
     let documented = names(&std::fs::read_to_string(&registry).expect("the switch registry is readable"));
     assert!(!documented.is_empty(), "the registry names no switch at all: something is wrong here");
 
-    let mentioned = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
+    let mut mentioned = read_names(&[workspace.join("crates"), workspace.join("apps")], &this_file());
+    // On a Mac the launcher is shell scripts (`tools/macos/*.sh`), and they read switches of
+    // their own (`LARP_RETINA`, `LARP_START_ANYWAY`): code like any other for this check.
+    mentioned.extend(launcher_names(&workspace.join("tools").join("macos")));
     let missing: Vec<&str> = documented.difference(&mentioned).map(String::as_str).collect();
     assert!(
         missing.is_empty(),
