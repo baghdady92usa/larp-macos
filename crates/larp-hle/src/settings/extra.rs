@@ -4,7 +4,9 @@
 //! and the command line going first), the mouse and camera lines of
 //! `controls.ini` (read by `crate::modules::gameinput`), and NVIDIA's
 //! shader heap (read at the start, set by `larp nv-profile` as
-//! Administrator).
+//! Administrator). Two of the start options are the world's: the crowd's
+//! and the traffic's density, which also change at once where the title's
+//! getters of them are hooked (`crate::population`).
 
 use std::sync::Mutex;
 
@@ -41,6 +43,11 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 /// A family of the title's rays on a Mac (`larp_gpu::shader_replace::TRACE_FAMILIES`):
 /// as `LARP_RT_MISS` has it, traced, or every ray a miss.
 const RAYS: &[(&str, &str)] = &[("auto", "menu.choice.auto"), ("traced", "look.mac.rays.traced"), ("miss", "look.mac.rays.miss")];
+
+/// A density of the world as a percentage of the title's own (`crate::population`): the
+/// number is what the menu's file keeps, and its name, shown as it is, is also what the
+/// row's variable is given at the start ([`density_asked`]). The title's own comes first.
+const DENSITIES: &[(&str, &str)] = &[("100", "100%"), ("75", "75%"), ("50", "50%"), ("25", "25%"), ("0", "0%")];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -200,6 +207,11 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    // The people and the cars of the world, scaled where the title reads their densities
+    // (`crate::population`): at once where its getters are hooked, and on a build of the
+    // title they are not known for the rows say that they change nothing ([`Density::hooked`]).
+    Start { key: "crowd_density", store: Store::Menu, values: DENSITIES, first: Some("LARP_CROWD_DENSITY") },
+    Start { key: "traffic_density", store: Store::Menu, values: DENSITIES, first: Some("LARP_TRAFFIC_DENSITY") },
     // A Mac's own rows (docs/macos.md, "The menu's Mac tab"): shown there alone ([`start`]).
     // Host ray tracing is D3DMetal's to give, when the process starts: `tools/macos/larp.sh`
     // reads the row from the menu's file before it starts Wine.
@@ -251,6 +263,81 @@ pub fn rays_asked(value: &str) -> Option<bool> {
     }
 }
 
+/// Which of the world's two densities a row sets (`crate::population`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Density {
+    Crowd,
+    Traffic,
+}
+
+/// The density start option `key` sets, if it is one of the two rows.
+pub(super) fn density(key: &str) -> Option<Density> {
+    match key {
+        "crowd_density" => Some(Density::Crowd),
+        "traffic_density" => Some(Density::Traffic),
+        _ => None,
+    }
+}
+
+impl Density {
+    /// Whether the title's getters of this density are hooked. Only then does its row change
+    /// anything, and then at once: the hooks read the scale at every call. They are placed at
+    /// the start in every run of a build of the title they are known for (`apps/larp`
+    /// `hooks.rs` `population`); on another build the row is kept and does nothing.
+    pub(super) fn hooked(self) -> bool {
+        match self {
+            Density::Crowd => crate::population::crowd_hooked(),
+            Density::Traffic => crate::population::traffic_hooked(),
+        }
+    }
+
+    /// The scale the hooks multiply by from now on (`None`: the title's own density).
+    fn set(self, scale: Option<f32>) {
+        match self {
+            Density::Crowd => crate::population::set_crowd(scale),
+            Density::Traffic => crate::population::set_traffic(scale),
+        }
+    }
+}
+
+/// The scale a density row's kept value stands for: its percentage, read as the rows'
+/// variables are (`crate::population::parse_scale`). `None` for what is no such value.
+pub(super) fn density_scale(value: &str) -> Option<f32> {
+    crate::population::parse_scale(&format!("{value}%"))
+}
+
+/// What a density row's kept value gives the row's variable at the start (`larp run`, which
+/// sets each start option's variable from the menu's file where the environment leaves it):
+/// its percentage. Nothing for the title's own density, which is the hooks' without being
+/// asked, and for a value that is none of the row's.
+pub fn density_asked(kept: &str) -> Option<&'static str> {
+    DENSITIES.iter().skip(1).find(|(value, _)| *value == kept).map(|&(_, percent)| percent)
+}
+
+/// A density row whose variable names no choice of the row's: a scale between them or above
+/// (`60%`, `1.5`) is shown as it is, at the choice nearest to it, and with a value that is
+/// no scale the start refused the variable, so the density is the title's own.
+fn off_the_choices(o: &Start, scale: Option<f32>) -> Selection {
+    let Some(scale) = scale else {
+        return Selection { index: default_of(o), custom: None };
+    };
+    let (index, _) = o.values.iter().enumerate()
+        .map(|(i, (value, _))| (i, (density_scale(value).expect("a density choice is a percentage") - scale).abs()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("density choices");
+    Selection { index, custom: Some(scale) }
+}
+
+/// A value between a row's choices as it is shown: a density as its percentage, the mouse's
+/// sensitivity as the number it is.
+pub(super) fn custom_name(o: &Start, custom: f32) -> String {
+    if density(o.key).is_some() {
+        format!("{}%", (custom * 100.0).round())
+    } else {
+        custom.to_string()
+    }
+}
+
 /// What C's `atoi` makes of `text`, which is how D3DMetal reads its switches: blanks, a sign,
 /// then digits up to the first character that is none; 0 where there is no digit.
 fn atoi(text: &str) -> i64 {
@@ -287,7 +374,9 @@ pub(super) fn name(text: &'static str) -> &'static str {
     larp_core::i18n::lookup(text).unwrap_or(text)
 }
 
-/// The restart hint for a vehicle edit depends on whether its hook was installed.
+/// The restart hint for a vehicle edit depends on whether its hook was installed. A density
+/// is changed at once where its getters are hooked; where they are not, the next start does
+/// not change it either, and the row's note says so in the hint's place.
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
@@ -296,7 +385,8 @@ pub(super) fn live_now(o: &Start) -> bool {
             o.key,
             "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
         ) || o.key.starts_with("panel_")
-            || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
+            || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+            || density(o.key).is_some_and(Density::hooked),
     }
 }
 
@@ -317,9 +407,14 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
-        && let Some(index) = match_first_value(o, &raw)
     {
-        return Selection { index, custom: None };
+        if let Some(index) = match_first_value(o, &raw) {
+            return Selection { index, custom: None };
+        }
+        // A density's variable takes more than the row offers (`60%`, `1.5`).
+        if density(o.key).is_some() {
+            return off_the_choices(o, crate::population::parse_scale(&raw));
+        }
     }
     let index = match o.store {
         Store::Sensitivity => {
@@ -391,6 +486,13 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             "0" | "false" | "off" | "no" => find("1"),
             _ => None,
         };
+    }
+
+    // A density's variable is a percentage or a factor (`50%`, `0.5`), and the row keeps the
+    // percentage's number: `50` there is a factor of fifty, which the start refuses.
+    if density(o.key).is_some() {
+        let scale = crate::population::parse_scale(trimmed)?;
+        return o.values.iter().position(|(v, _)| density_scale(v) == Some(scale));
     }
 
     if let Some(idx) = find(&lower) {
@@ -521,6 +623,18 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once: each dispatch asks which of a program's two forms runs.
         larp_gpu::shader_replace::set_trace_family(family, rays_asked(value));
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if let Some(which) = density(o.key) {
+        // At once where the title's getters are hooked: the hooks read the scale at every call.
+        // Kept all the same on a build with no hooks for it, where it changes nothing.
+        which.set(density_scale(value));
+        println!(
+            "settings       menu: {} -> {}{}",
+            o.key,
+            name(o.values[to].1),
+            if which.hooked() { "" } else { " (kept; no hooks for this title build, nothing changes)" }
+        );
         return;
     }
     if o.key == "mac_ambient" {
@@ -992,6 +1106,114 @@ mod tests {
         assert_eq!(rays_asked(""), None);
     }
 
+    /// The crowd's and the traffic's rows: each with its variable, a name and an account of
+    /// it, the title's own density first, and every choice a percentage that is the scale
+    /// the hooks are given, at the start through the row's variable and from the row itself.
+    #[test]
+    fn the_density_rows_have_their_texts_and_choices_that_are_scales() {
+        for (key, variable, which) in [
+            ("crowd_density", "LARP_CROWD_DENSITY", Density::Crowd),
+            ("traffic_density", "LARP_TRAFFIC_DENSITY", Density::Traffic),
+        ] {
+            let row = STARTS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no row {key}"));
+            assert_eq!((row.store, row.first), (Store::Menu, Some(variable)), "{key}");
+            assert_eq!(density(key), Some(which));
+            for text in ["label", "about"] {
+                let message = format!("look.start.{key}.{text}");
+                assert!(larp_core::i18n::lookup(&message).is_some(), "{message} has no text");
+            }
+            let scales: Vec<Option<f32>> = row.values.iter().map(|(value, _)| density_scale(value)).collect();
+            assert_eq!(scales, [Some(1.0), Some(0.75), Some(0.5), Some(0.25), Some(0.0)], "{key}");
+            for (n, &(value, shown)) in row.values.iter().enumerate() {
+                // Shown as the percentage it is.
+                assert_eq!(shown, format!("{value}%"), "{key}");
+                // The title's own is not asked of the variable; every other choice is, as
+                // the scale the row itself sets.
+                match density_asked(value) {
+                    None => assert_eq!(n, 0, "{key} = {value} is given to no variable"),
+                    Some(asked) => {
+                        assert_ne!(n, 0, "{key}: the title's own density is asked for");
+                        assert_eq!(crate::population::parse_scale(asked), density_scale(value), "{key} = {value}");
+                    }
+                }
+            }
+        }
+        assert_eq!(density("stretch"), None);
+        assert_eq!(density_scale("banana"), None);
+        assert_eq!(density_asked("60"), None);
+        assert_eq!(density_asked(""), None);
+        assert!(larp_core::i18n::lookup("look.density.no_hooks").is_some());
+    }
+
+    /// A variable's scale that is no choice of the row's is shown as it is, at the choice
+    /// nearest to it; with a value the start refuses the density is the title's own.
+    #[test]
+    fn a_density_off_the_rows_choices_is_shown_as_it_is() {
+        let o = STARTS.iter().find(|s| s.key == "crowd_density").expect("crowd_density");
+        let at = |raw: &str| {
+            let found = off_the_choices(o, crate::population::parse_scale(raw));
+            (o.values[found.index].0, found.custom)
+        };
+        assert_eq!(at("125%"), ("100", Some(1.25)));
+        assert_eq!(at("1.5"), ("100", Some(1.5)));
+        assert_eq!(at("6.25%"), ("0", Some(0.0625)));
+        let (nearest, between) = at("60%");
+        assert_eq!(nearest, "50");
+        assert!(between.is_some_and(|scale| (scale - 0.6).abs() < 1e-6), "{between:?}");
+        assert_eq!(at("banana"), ("100", None));
+        assert_eq!(at("50"), ("100", None));
+        // No choice is marked as the one in force while the scale is between them.
+        let found = off_the_choices(o, Some(1.25));
+        assert!((0..o.values.len()).all(|n| !found.selected(n)));
+
+        assert_eq!(custom_name(o, 0.6), "60%");
+        assert_eq!(custom_name(o, 1.5), "150%");
+        let sensitivity = STARTS.iter().find(|s| s.key == "sensitivity").expect("sensitivity");
+        assert_eq!(custom_name(sensitivity, 1.48), "1.48");
+    }
+
+    /// A density row's change reaches the scale the hooks read at once and is kept in the
+    /// menu's file; the title's own density, the default, is taken out of the file again.
+    #[test]
+    fn a_density_row_sets_the_scale_at_once_and_keeps_it() {
+        let i = STARTS.iter().position(|o| o.key == "traffic_density").expect("traffic_density");
+        if fixed(i) {
+            return; // LARP_TRAFFIC_DENSITY set where the tests run: the option is fixed
+        }
+        let _scales = crate::population::test_scales();
+        let dir = std::env::temp_dir().join(format!("larp-extra-density-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let half = STARTS[i].values.iter().position(|(v, _)| *v == "50").expect("50%");
+        set(&mut s, i, half);
+        let scale_half = crate::population::traffic();
+        let kept_half = menu::value(&s, "traffic_density");
+        let shown_half = current(&s, i);
+        let file_half = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        set(&mut s, i, 0);
+        let scale_own = crate::population::traffic();
+        let kept_own = menu::value(&s, "traffic_density");
+        let shown_own = current(&s, i);
+        let file_own = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(scale_half, 0.5);
+        assert_eq!(kept_half.as_deref(), Some("50"));
+        assert_eq!(shown_half, half);
+        assert!(file_half.contains("traffic_density = 50"), "{file_half:?}");
+        assert_eq!(scale_own, 1.0);
+        assert_eq!(kept_own, None);
+        assert_eq!(shown_own, 0);
+        assert!(!file_own.contains("traffic_density"), "{file_own:?}");
+    }
+
     #[test]
     fn performance_preset_only_uses_known_picture_settings() {
         for &(key, value) in PERFORMANCE_SETTINGS {
@@ -1091,6 +1313,18 @@ mod tests {
         assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
         assert_eq!(val("sensitivity", "1.0"), Some("1"));
         assert_eq!(val("stream_budget", "4000"), Some("4000"));
+
+        // A density's variable is a percentage or a factor, as its reader takes it.
+        assert_eq!(val("crowd_density", "50%"), Some("50"));
+        assert_eq!(val("crowd_density", "0.5"), Some("50"));
+        assert_eq!(val("crowd_density", " 75 % "), Some("75"));
+        assert_eq!(val("traffic_density", "0"), Some("0"));
+        assert_eq!(val("traffic_density", "1"), Some("100"));
+        assert_eq!(val("traffic_density", "100%"), Some("100"));
+        // `50` is a factor of fifty, which the start refuses: not the row's 50%.
+        assert_eq!(val("crowd_density", "50"), None);
+        assert_eq!(val("crowd_density", "60%"), None);
+        assert_eq!(val("traffic_density", "on"), None);
 
         let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         assert_eq!(

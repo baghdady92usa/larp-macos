@@ -16,7 +16,12 @@
 //! part.
 //!
 //! Asked for by `LARP_CROWD_DENSITY` and `LARP_TRAFFIC_DENSITY`
-//! ([`env_scale`]), read once at start, for measuring what a density costs.
+//! ([`env_scale`]), read once at start, and by the settings menu's two rows
+//! (`crate::settings`, `crowd_density` and `traffic_density`): what a row
+//! keeps is given to its variable at the start where the environment leaves
+//! it, and a change of the row sets the scale while the title runs. The
+//! rows ask [`crowd_hooked`] and [`traffic_hooked`] whether they have an
+//! effect at all: the getters are known for one build of the title.
 //!
 //! From vodka (github.com/skuza-oss/vodka, GPL-3.0-or-later, 225e47f and
 //! bd7ba0d), without its settings rows and its launcher's.
@@ -176,6 +181,18 @@ pub fn mark_hooked(crowd: bool, traffic: bool) {
     STATE.mark_hooked(crowd, traffic);
 }
 
+/// Whether every getter of the crowd's group is hooked: only then does the
+/// crowd's scale change anything. False on a build of the title the getters
+/// are not known for, and where one of them was not as expected.
+pub fn crowd_hooked() -> bool {
+    STATE.is_crowd_hooked()
+}
+
+/// Whether both getters of the traffic's group are hooked ([`crowd_hooked`]).
+pub fn traffic_hooked() -> bool {
+    STATE.is_traffic_hooked()
+}
+
 /// Sets the crowd's scale: 0.0 to 1.5 (clamped), and 1.0 for `None` or a
 /// value that is not a number. The wanted part of the pedestrian pool takes
 /// the same scale but never more than 1.0.
@@ -234,12 +251,22 @@ pub fn env_scale(name: &str) -> Option<f32> {
     scale
 }
 
+/// Held by every test that sets the process's scales, here and through the
+/// menu's rows (`crate::settings`): the test harness runs tests on parallel
+/// threads, and one would read what another set.
+#[cfg(test)]
+pub(crate) fn test_scales() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn crowd_and_traffic_scales_clamp_safely() {
+        let _scales = test_scales();
         set_crowd(None);
         assert_eq!(crowd(), 1.0);
         assert_eq!(crowd_cap(), 1.0);
@@ -290,6 +317,18 @@ mod tests {
         assert!((bits(&TEST_CROWD_CAP) - 0.4).abs() < 1e-6);
         assert!((bits(&TEST_CROWD) - 0.4).abs() < 1e-6);
         assert!((bits(&TEST_TRAFFIC) - 0.6).abs() < 1e-6);
+    }
+
+    /// A group says it is hooked only once all its hooks are placed, each
+    /// group for itself: what the menu's rows go by.
+    #[test]
+    fn a_group_is_hooked_only_when_it_is_marked_so() {
+        let state = PopulationState::new();
+        assert!(!state.is_crowd_hooked() && !state.is_traffic_hooked());
+        state.mark_hooked(false, true);
+        assert!(!state.is_crowd_hooked() && state.is_traffic_hooked());
+        state.mark_hooked(true, false);
+        assert!(state.is_crowd_hooked() && !state.is_traffic_hooked());
     }
 
     /// A crowd above 1.0 raises the densities but not the wanted part of

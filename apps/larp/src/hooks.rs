@@ -2812,23 +2812,31 @@ fn install_population_group(
 }
 
 /// What the start's log says of one group of population hooks: the scale
-/// its getters are multiplied by, or why they are left alone.
+/// its getters are multiplied by and whether its variable asked for it, or
+/// why they are left alone.
 fn population_group_said(variable: &str, asked: Option<f32>, placed: usize, of: usize) -> String {
     match asked {
-        None => format!("as the title has it ({variable} is not set, no hook)"),
-        Some(scale) if placed == of => format!("x{scale:.2} ({variable}, {of} getters hooked)"),
-        Some(_) => format!("as the title has it ({variable} is set, but {placed} of {of} getters were hooked)"),
+        _ if placed != of => format!("as the title has it ({placed} of {of} getters were hooked, so none is scaled)"),
+        Some(scale) => format!("x{scale:.2} ({variable}, {of} getters hooked)"),
+        None => format!("x1.00 ({variable} asks for none; {of} getters hooked, for the menu's row)"),
     }
 }
 
 /// Detours the title's population density getters in the image at `base`,
 /// if it is a build we have them for, so what they return is multiplied
-/// by the scale `LARP_CROWD_DENSITY` or `LARP_TRAFFIC_DENSITY` asks for
-/// (`larp_hle::population`: `50%` or `0.5`, 0% to 150%). A group whose
-/// variable is not set is not hooked, and with neither set nothing is
-/// placed at all; a group asked for 100% is hooked and multiplies by 1.0,
-/// which is the way to measure the hooks alone. A group that could not be
-/// hooked whole stays at 1.0. Call before the title runs.
+/// by a scale (`larp_hle::population`). The scale at the start is the one
+/// `LARP_CROWD_DENSITY` or `LARP_TRAFFIC_DENSITY` asks for (`50%` or `0.5`,
+/// 0% to 150%), which is the user's own or what `larp run` gave the
+/// variable from the settings menu's row (`run::menu_choices`), and 1.0
+/// with neither.
+///
+/// Both groups are hooked in every run of such a build, asked for or not:
+/// the menu's rows set a scale while the title runs, which a hook placed
+/// only on demand could not follow before the next start. A hook at 1.0
+/// returns the getter's own float. A group that could not be hooked whole
+/// stays at 1.0, and says so to the rows (`larp_hle::population::crowd_hooked`),
+/// as does a build with no table: there the rows show that they change
+/// nothing. Call before the title runs.
 ///
 /// From vodka (github.com/skuza-oss/vodka, GPL-3.0-or-later, 225e47f and
 /// bd7ba0d), where a settings row sets the scales.
@@ -2837,11 +2845,13 @@ pub fn population(blake3_hex: &str, base: usize) {
     const TRAFFIC: &str = "LARP_TRAFFIC_DENSITY";
     let crowd = larp_hle::population::env_scale(CROWD);
     let traffic = larp_hle::population::env_scale(TRAFFIC);
-    if crowd.is_none() && traffic.is_none() {
-        return;
-    }
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
-        tracing::warn!("hook: none for this build (population): {CROWD} and {TRAFFIC} do nothing");
+        // Said only where a density was asked for; the menu's rows say it themselves.
+        if crowd.is_some() || traffic.is_some() {
+            tracing::warn!(
+                "hook: none for this build (population): {CROWD}, {TRAFFIC} and the menu's rows for them do nothing"
+            );
+        }
         return;
     };
     let mut place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
@@ -2867,9 +2877,9 @@ pub fn population(blake3_hex: &str, base: usize) {
         ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
         ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
     ];
-    // Only a group that was asked for is touched.
-    let crowd_placed = if crowd.is_some() { install_population_group(&crowd_specs, &mut place) } else { 0 };
-    let traffic_placed = if traffic.is_some() { install_population_group(&traffic_specs, &mut place) } else { 0 };
+    // Both groups, whatever was asked: a row of the menu may ask later, while the title runs.
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
     let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
     // `None` is 1.0, which a group that is not hooked whole keeps anyway.
     larp_hle::population::set_crowd(crowd);

@@ -322,7 +322,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
-    // Crowd and traffic density, where the environment asks for one, before the title runs.
+    // Crowd and traffic density (the environment's, else the F10 rows'), before the title runs.
     crate::hooks::population(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -1109,7 +1109,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1207,6 +1207,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "midnight" => Some("midnight"),
             _ => None,
         }),
+        // The people and the cars of the world (`crate::hooks::population` reads the variables).
+        ("crowd_density", "LARP_CROWD_DENSITY", larp_hle::settings::density_asked),
+        ("traffic_density", "LARP_TRAFFIC_DENSITY", larp_hle::settings::density_asked),
     ];
     for (key, var, to) in vars {
         if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {

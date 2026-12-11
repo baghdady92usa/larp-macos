@@ -361,6 +361,8 @@ impl Outcome {
 /// mode (set at once, as Alt+Enter does), not the panels' (read at their next
 /// painting), and not live DualSense controls (`ds_trigger_strength`,
 /// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
+/// Nor the crowd's and the traffic's density: set at once where the title's
+/// getters are hooked, and where they are not a restart changes nothing either.
 fn start_needs_restart(key: &str) -> bool {
     start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
 }
@@ -369,6 +371,7 @@ fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
     !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
         && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
+        && extra::density(key).is_none()
 }
 
 /// Whether the Controls values to import wait for the next start: only the vehicle camera's
@@ -1089,6 +1092,8 @@ mod tests {
         assert!(!start_needs_restart("panel_anything"));
         assert!(!start_needs_restart("ds_lightbar"));
         assert!(!start_needs_restart("haptics_gain"));
+        assert!(!start_needs_restart("crowd_density"));
+        assert!(!start_needs_restart("traffic_density"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));
         assert!(start_needs_restart_with_haptics("ds_haptics", false));
         assert!(start_needs_restart("advisor"));

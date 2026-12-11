@@ -89,6 +89,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
+            ("look.section.world", &["+crowd_density", "+traffic_density"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
@@ -707,12 +708,14 @@ fn view(s: &mut State) -> View {
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    // A density with no hooks for this build of the title changes nothing: dim, as a fixed row is.
+                    let idle = super::extra::density(o.key).is_some_and(|d| !d.hooked());
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        value: at.custom.map_or_else(|| values[at.index].clone(), |custom| super::extra::custom_name(o, custom)),
                         control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || idle,
                         pending: false,
                     }
                 }
@@ -845,6 +848,10 @@ fn view(s: &mut State) -> View {
                     None => t("look.mac.rays.mixed"),
                 };
                 vec![format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&now]))]
+            } else if super::extra::density(o.key).is_some() {
+                // Its getters are not hooked (another build of the title): the next start
+                // changes nothing either, so the row says what is so and promises nothing.
+                vec![t("look.density.no_hooks").to_owned()]
             } else {
                 vec![t("look.console.next").to_owned()]
             };
@@ -1961,6 +1968,53 @@ pub(super) mod tests {
         // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+    }
+
+    /// The crowd's and the traffic's density have a section of their own on the Display tab,
+    /// each row a start option with its texts.
+    #[test]
+    fn the_display_tab_has_the_world_section_with_the_two_density_rows() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.world").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["+crowd_density", "+traffic_density"][..]));
+        for key in ["crowd_density", "traffic_density"] {
+            assert!(super::super::extra::STARTS.iter().any(|s| s.key == key), "{key} is no start option");
+            for text in ["label", "about"] {
+                let message = format!("look.start.{key}.{text}");
+                assert!(larp_core::i18n::lookup(&message).is_some(), "{message} has no text");
+            }
+        }
+        for text in ["look.section.world", "look.density.no_hooks"] {
+            assert!(larp_core::i18n::lookup(text).is_some(), "{text} has no text");
+        }
+    }
+
+    /// Where the title's density getters are not hooked (no test places them, as on a build
+    /// of the title they are not known for), a density's row is dim and says that it changes
+    /// nothing, in place of a promise for the next start.
+    #[test]
+    fn a_density_row_without_its_hooks_is_dim_and_says_so() {
+        use crate::settings::{Opt, SETTINGS, file};
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for key in ["crowd_density", "traffic_density"] {
+            let i = super::super::extra::start(key).unwrap_or_else(|| panic!("{key} is no start option"));
+            let at = rows(&tabs(&state)[0]).iter().position(|item| *item == Item::Start(i)).unwrap_or_else(|| panic!("{key} has no row on the first tab"));
+            state.menu.look.row = vec![at];
+            let v = view(&mut state);
+            assert!(matches!(&v.lines[v.picked], Line::Row { dim: true, .. }), "{key}");
+            assert!(v.notes.iter().any(|note| note.as_str() == t("look.density.no_hooks")), "{key}: {:?}", v.notes);
+            assert!(v.notes.iter().all(|note| note.as_str() != t("look.console.next")), "{key}: {:?}", v.notes);
         }
     }
 
