@@ -3702,7 +3702,8 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
-        let is_amd = desc.as_ref().is_some_and(desc_amd);
+        let on_macos = larp_core::host::on_macos();
+        let is_amd = host_amd(on_macos, desc.as_ref());
         larp_shader::emit::set_host_amd(is_amd);
         if is_amd {
             tracing::info!(
@@ -3710,7 +3711,7 @@ fn create() -> windows::core::Result<Host> {
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 "host device: AMD GPU; the shader translator's AMD workarounds apply as listed"
             );
-        } else if desc.is_some_and(|d| d.VendorId == 0x1002) {
+        } else if !on_macos && desc.is_some_and(|d| d.VendorId == 0x1002) {
             tracing::info!(
                 "host device: the adapter reports AMD's vendor id but names another vendor's card (DXVK hides \
                  it); the AMD workarounds stay off"
@@ -19920,8 +19921,7 @@ impl Host {
     /// Mode" with AMD's vendor id (`D3DM_VENDOR_ID` changes it), and what
     /// this asks for is AMD's driver.
     pub(crate) fn is_amd(&self) -> bool {
-        !larp_core::host::on_macos()
-            && self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| desc_amd(&d))
+        host_amd(larp_core::host::on_macos(), self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).as_ref())
     }
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
@@ -22398,9 +22398,18 @@ mod swap_buffer_tests {
     }
 }
 
+/// Whether the host's card is AMD's, for [`Host::is_amd`] and for what the
+/// shader translator is told at the device's setup: [`desc_amd`] of its
+/// adapter, and never on a Mac, whose adapter (Apple's D3DMetal: "AMD
+/// Compatibility Mode") carries AMD's vendor id unless `D3DM_VENDOR_ID`
+/// names another, with no driver of AMD's behind it.
+fn host_amd(on_macos: bool, desc: Option<&DXGI_ADAPTER_DESC1>) -> bool {
+    !on_macos && desc.is_some_and(desc_amd)
+}
+
 #[cfg(test)]
 mod amd_adapter_tests {
-    use super::{amd_adapter, desc_amd};
+    use super::{amd_adapter, desc_amd, host_amd};
     use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
 
     fn desc(vendor: u32, name: &str) -> DXGI_ADAPTER_DESC1 {
@@ -22426,6 +22435,18 @@ mod amd_adapter_tests {
     #[test]
     fn an_amd_card_is_amd() {
         assert!(amd_adapter(0x1002, "AMD Radeon RX 5700 XT"));
+    }
+
+    /// D3DMetal's adapter passes for AMD's by id and name; on a Mac nothing does.
+    #[test]
+    fn a_macs_adapter_is_not_amd_whatever_it_is_called() {
+        let mac = desc(0x1002, "AMD Compatibility Mode");
+        assert!(desc_amd(&mac));
+        assert!(!host_amd(true, Some(&mac)));
+        assert!(!host_amd(true, Some(&desc(0x1002, "AMD Radeon RX 7900 XTX"))));
+        assert!(host_amd(false, Some(&desc(0x1002, "AMD Radeon RX 7900 XTX"))));
+        assert!(!host_amd(false, Some(&desc(0x10de, "NVIDIA GeForce RTX 3080"))));
+        assert!(!host_amd(false, None));
     }
 
     #[test]
