@@ -2191,6 +2191,18 @@ mod replacement_fallback_tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 
+        // Apple's D3DMetal makes the pair whose pixel input no vertex output
+        // feeds: there is no refusal to fall back from, and the replacement
+        // stays (what such a pipeline then draws is Metal's to say).
+        if larp_core::host::on_macos() {
+            let made = HostPipeline::make_on(&device, false, false, false, || {}, &[vs.clone(), ps.clone()], Some(&g), false)
+                .expect("D3DMetal makes the mismatched pair");
+            assert!(
+                made.stages[1].translated().replaced,
+                "D3DMetal refuses the mismatched pair now: the rest of this test can run there"
+            );
+            return;
+        }
         // Distinct user_data size on the translated fallback proves the retry
         // rebuilds bindings, root signature, and blob identity from it.
         let fallback_pso = HostPipeline::make_on(

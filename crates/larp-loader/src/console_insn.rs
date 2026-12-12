@@ -1590,6 +1590,14 @@ mod resident_tests {
         let fixed = Fixed::new();
         let at = fixed.0 + 100;
         let end = resident_writable_end(at);
+        // Wine on macOS answers no working set (no page of it is "valid"),
+        // so nothing is taken here and the question goes on to
+        // `VirtualQuery` (`writable_end`), as before this was asked first.
+        if larp_core::host::on_macos() {
+            assert_eq!(end, None, "Wine on macOS answers a working set now: the rest of this test can run there");
+            assert!(writable_end(at).is_some_and(|region| region >= fixed.end()));
+            return;
+        }
         assert_eq!(end, Some(fixed.end()), "the 8 touched pages, not the reserved rest");
         assert!(resident_writable_end(0x10).is_none(), "the null page");
         let code = resident_writable_end as *const () as usize as u64;
@@ -1608,6 +1616,13 @@ mod resident_tests {
         let (at, end) = (fixed.0, fixed.end());
         REGIONS.with(|r| r.set(Regions::EMPTY));
         RUN.with(|r| r.set((0, 0, 0)));
+        // Wine on macOS answers no working set (the test above): the answer
+        // is the region's, and no run is remembered.
+        if larp_core::host::on_macos() {
+            assert!(writable_end(at).is_some_and(|region| region >= end));
+            assert_eq!(RUN.with(|r| r.get()), (0, 0, 0));
+            return;
+        }
         assert_eq!(writable_end(at), Some(end), "the 8 touched pages");
         let (start, run_end, uses) = RUN.with(|r| r.get());
         assert_eq!((start, run_end, uses), (at, end, REGION_USES));
